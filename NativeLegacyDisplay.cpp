@@ -63,6 +63,9 @@ extern "C" void native_legacy_transfer_observed(IOReturn,const void *,uint64_t);
 extern "C" void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes);
 extern "C" unsigned native_legacy_prepare_report(char *out,unsigned cap);
 extern "C" void native_legacy_retirement_observed(IOService *);
+/* H734b: beat counters from the probe TU - vsync three-state + retirement absolutes */
+extern "C" void native_legacy_vsync_counts(unsigned *,unsigned long long *,unsigned long long *,unsigned long long *);
+extern volatile uint32_t native_legacy_retirement_calls;
 // GPU hand-off (boot-arg sheng-fb-gpu=1): the frame is offered to the privileged GPU client instead of being copied; the swap retires when the
 // client reports the GPU copy done (native_legacy_gpu_complete). A refused offer or a failed copy uses the CPU copy below and is counted.
 extern "C" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height);
@@ -191,6 +194,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void progressTick() {
         if(!progressTimer)return;
         progressSeconds++;
+        // H734b: positive 10s heartbeat with absolute retirement and vsync
+        // counters - "no swap" stops being an absence of rows and becomes an
+        // observed zero; arms/sent/idle separate unregistered, registered-
+        // untriggered and triggered states on one line.
+        if(progressSeconds%10==0){unsigned bh=0;unsigned long long bs=0,ba=0,bi=0;native_legacy_vsync_counts(&bh,&bs,&ba,&bi);IOLog("NATIVE_LEGACY: beat sec=%u retire=%u vsync hz=%u arms=%llu sent=%llu idle=%llu\n",progressSeconds,native_legacy_retirement_calls,bh,ba,bs,bi);}
         progress(progressSeconds,900);
         progressTimer->wakeAtTime(mach_absolute_time()+19200000ULL);
     }
@@ -564,6 +572,7 @@ public:
         // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it the render server keeps its own
         // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when sheng-vsync asks for more.
         unsigned hz=0;PE_parse_boot_argn("sheng-vsync",&hz,sizeof(hz));
+        IOLog("NATIVE_LEGACY: vsync bootarg hz=%u primary=%d\n",hz,primary?1:0);
         if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
         // H140: backboardd registers an IOPropertyMatch notification on
         // "backlight-control" and only then brings up the display path.
