@@ -206,8 +206,18 @@ extern "C" void native_legacy_surface_record(uintptr_t ptr,uint32_t w,uint32_t h
     SurfaceReg *r=surfaceRegSlot(ptr,true);
     if(!r||r->dims)return;
     r->dims=1;r->w=w;r->h=h;r->fmt=fmt;r->planes=planes;r->v9c=v9c;
-    IOLog("NATIVE_SURF: dims ptr=%p %ux%u fmt=%u planes=%u submits=%u id9c=0x%x\n",
-        (void*)ptr,w,h,fmt,planes,r->submits,r->v9c);
+    /* H747E cross-check: candidate surface-ID fields on the IOSurface kernel
+     * object. Known layout: +0x80 fmt, +0x98 planes, +0x9c id9c. These three
+     * extra u32 are UNVERIFIED candidates (cA0/cA4/cA8) to be matched against
+     * the userland IOSurfaceGetID ground truth (h747#sid). Two distinct
+     * surfaces per boot make a coincidence match detectable. Read-only via
+     * the same object we already deref for fmt/planes. */
+    uint32_t cA0=0,cA4=0,cA8=0;
+    memcpy(&cA0,(const unsigned char*)ptr+0xa0,4);
+    memcpy(&cA4,(const unsigned char*)ptr+0xa4,4);
+    memcpy(&cA8,(const unsigned char*)ptr+0xa8,4);
+    IOLog("NATIVE_SURF: dims ptr=%p %ux%u fmt=%u planes=%u submits=%u id9c=0x%x cand=0x%x/0x%x/0x%x\n",
+        (void*)ptr,w,h,fmt,planes,r->submits,r->v9c,cA0,cA4,cA8);
 }
 extern "C" void native_legacy_surface_scan(uintptr_t ptr,uint32_t zs,uint32_t total,uint32_t first_nz_yx) {
     SurfaceReg *r=surfaceRegSlot(ptr,true);
