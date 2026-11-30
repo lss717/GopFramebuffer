@@ -262,6 +262,22 @@ __attribute__((noinline)) void native_legacy_swap_validation_checkpoint(bool acc
     if(!accepted||!request)return;
     acceptThreadObserved(current_thread());
     acceptSurfaceObserved(reinterpret_cast<uintptr_t>(surface));
+    /* H747J same-transaction aggregation, runs for EVERY accepted row (the
+     * per-request identity below is the reliable counter; the detailed dump
+     * stays capped at 4). Repeats of one request pointer are counted, and a
+     * summary row is emitted every 64 repeats so an 81-row storm is explained
+     * by data, not by the cap window. Pointer equality is window-scoped:
+     * address reuse/concurrency limit it to a strong-same-context hint. */
+    static const void *lastReq=nullptr;
+    static unsigned sameReq, distinctReq;
+    if(request!=lastReq){
+        if(sameReq) IOLog("NATIVE_LEGACY: accept agg prev=%p n=%u distinct=%u\n",
+            lastReq,sameReq,distinctReq+1);
+        lastReq=request; sameReq=1; ++distinctReq;
+    } else if(++sameReq % 64u == 0u) {
+        IOLog("NATIVE_LEGACY: accept agg req=%p n=%u distinct=%u\n",
+            request,sameReq,distinctReq);
+    }
     if(accDumped>=4)return;
     accDumped++;
     const unsigned char *bytes=reinterpret_cast<const unsigned char *>(request);
@@ -286,6 +302,8 @@ __attribute__((noinline)) void native_legacy_swap_validation_checkpoint(bool acc
         (unsigned long long)surfaces[2],(unsigned long long)surfaces[3],
         st[0],st[1],st[2],op[0],op[1],op[2],w,h,
         r0[0],r0[1],r0[2],r0[3],r1[0],r1[1],r1[2],r1[3]);
+    IOLog("NATIVE_LEGACY: accept bind n=%u req=%p rep=%u surface=%p s0=%llx (rep: window-scoped hint; agg rows are the reliable counter)\n",
+        accDumped,request,sameReq,(void*)surface,(unsigned long long)surfaces[0]);
 }
 // Last rejected swap request, copied from the original request layout the validator reads (offsets
 // qualified in NativeLegacyDisplay::validateSwap). Observation only; nothing here changes the verdict.
@@ -539,7 +557,7 @@ enum {kSeenClients=8,kSelectors=96,kRegEvents=8,kVtableSlots=256};
 struct ClientStat {
     uintptr_t object;int pid;uint32_t calls,fails,fixups;uint32_t selector_calls[kSelectors],selector_fails[kSelectors],selector_status[kSelectors];
     unsigned regs;struct {uint32_t type;uint64_t port;uint32_t ref,status;} reg[kRegEvents];
-    uint64_t sel6_first[3],sel6_last[3];uint32_t sel6_distinct;uint64_t sel6_seen[8][3];uint32_t sel6_calls[8],sel6_fails[8],sel6_status[8];
+    unsigned sel3_shown;uint64_t sel6_first[3],sel6_last[3];uint32_t sel6_distinct;uint64_t sel6_seen[8][3];uint32_t sel6_calls[8],sel6_fails[8],sel6_status[8];
     uint32_t seq_count;struct {uint32_t a,b,c,status,done,presented;} seq[24];
     uintptr_t original_external,original_register;
 };
@@ -634,6 +652,29 @@ static IOReturn wrappedExternal(IOUserClient *client,uint32_t selector,IOExterna
          * sequence unreconstructable. Every call now gets an ordinal seq row
          * until a 64-call budget per client, and selector 72 (vsync client
          * registration) always arrives visibly inside its first four calls. */
+        /* H747J: GetLayerDefaultSurface reject census - on any failing selector 3,
+         * print the selector-registry snapshot (calls/fails/last status) so the
+         * rejection can be read against what DID happen on this connection.
+         * Pure existing-state readout; no derefs of foreign objects. */
+        if(selector==3 && status && stat->sel3_shown<2) {
+            ++stat->sel3_shown;
+            char cb[220];
+            const uint32_t inc=args?(uint32_t)args->scalarInputCount:0;
+            const uint32_t outc=args?(uint32_t)args->scalarOutputCount:0;
+            int off=snprintf(cb,sizeof cb,"sel3 reject status=%x in=%llx,%llx outc=%u out0=%llx",
+                (unsigned)status,
+                (unsigned long long)(args&&args->scalarInput&&inc>0?args->scalarInput[0]:0),
+                (unsigned long long)(args&&args->scalarInput&&inc>1?args->scalarInput[1]:0),
+                outc,
+                (unsigned long long)(args&&args->scalarOutput&&outc>0?args->scalarOutput[0]:0));
+            const unsigned show[]={0,3,4,5,6,7,8};
+            for(unsigned q=0;q<7 && off<(int)sizeof(cb)-24;++q)
+                off+=snprintf(cb+off,sizeof(cb)-off," s%u:%u/%u/%x",show[q],
+                    (unsigned)(show[q]<kSelectors?stat->selector_calls[show[q]]:0),
+                    (unsigned)(show[q]<kSelectors?stat->selector_fails[show[q]]:0),
+                    (unsigned)(show[q]<kSelectors?stat->selector_status[show[q]]:0));
+            IOLog("NATIVE_LEGACY: %s\n",cb);
+        }
         if(selector==72 && seen<=4) {
             struct thread *a72_kt=current_thread();
             IOLog("NATIVE_LEGACY: client sel72 arrive pid=%d n=%u tid=%llu status=%x\n",
