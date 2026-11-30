@@ -86,6 +86,56 @@ extern "C" void native_legacy_vsync_observed(unsigned event,unsigned hz);
 extern "C" uint64_t mach_continuous_time(void);
 // 32-bit BGRA, plain ('BGRA') or in Apple's lossless-compressed spelling ('&BGA', one plane): the GPU that renders the surface here writes plain rows
 // either way (no compression is implemented), so the bytes are the same.
+/* H762 FGRID: bounded read-only luminance-grid snapshots of THIS frame's copy.
+ * side 's' = the mapped source IOSurface (what the compositor painted);
+ * side 'd' = the scanout buffer read AFTER this copy's store barrier - GOP buffer
+ * content only, NOT proof of the physical panel (boot UI may repaint it later).
+ * Grid 20x27 cells, 3x3 sub-samples per cell; nibble = cell max luma >> 4; a
+ * bright-cell bitmap (cell max >= 96) reports coverage so thin glyph strokes
+ * count even when no lucky sample lands on them. Emits the first 12 copies per
+ * side and every 128th afterwards, hard cap 48 lines per side. Plain BGRA only
+ * (other layouts return without consuming the cap). No new mappings, no writes. */
+static void native_legacy_fgrid(const volatile unsigned char *src,uint64_t srcLen,uint64_t srcStride,
+                                const volatile unsigned char *dst,uint64_t dstLen,uint64_t dstStride,
+                                uint32_t w,uint32_t h,uint32_t fmt,uint32_t seq,char side) {
+    static unsigned seenS=0,seenD=0;
+    if(fmt!=0x42475241u) return;
+    if(w<200u||h<200u) return;
+    unsigned &seen=(side=='s'?seenS:seenD);
+    if(seen>=48u) return;
+    ++seen;
+    if(seen>12u && (seq%128u)!=0u) return;
+    const volatile unsigned char *p=(side=='s')?src:dst;
+    uint64_t len=(side=='s')?srcLen:dstLen;
+    uint64_t stride=(side=='s')?srcStride:dstStride;
+    if(!p||!stride||len<stride*(uint64_t)h) return;
+    const unsigned GY=20,GX=27,SUB=3,TOT=GY*GX;
+    uint64_t cellY=h/GY,cellX=w/GX;
+    if(!cellY||!cellX) return;
+    static const char hx[]="0123456789abcdef";
+    char data[TOT+1]; unsigned char acc[(TOT+7)/8]={}; unsigned bright=0;
+    for(unsigned cy=0;cy<GY;cy++) for(unsigned cx=0;cx<GX;cx++) {
+        unsigned best=0;
+        for(unsigned sy=0;sy<SUB;sy++) for(unsigned sx=0;sx<SUB;sx++) {
+            uint64_t y=(uint64_t)cy*cellY+((uint64_t)sy*cellY)/SUB+cellY/(2*SUB);
+            uint64_t x=(uint64_t)cx*cellX+((uint64_t)sx*cellX)/SUB+cellX/(2*SUB);
+            if(y>=h||x>=w) continue;
+            uint64_t off=y*stride+x*4;
+            if(off+3>=len) continue;
+            unsigned luma=(((unsigned)p[off+2])+(unsigned)p[off+1]+(unsigned)p[off])/3u; /* B,G,R */
+            if(luma>best) best=luma;
+        }
+        unsigned idx=cy*GX+cx;
+        data[idx]=hx[(best>>4)&0xfu];
+        if(best>=96u){ acc[idx/8]|=(unsigned char)(1u<<(idx&7u)); ++bright; }
+    }
+    data[TOT]=0;
+    char mask[(TOT+7)/8*2+1]; unsigned mp=0;
+    for(unsigned b=0;b<(TOT+7)/8;b++){ mask[mp++]=hx[acc[b]>>4]; mask[mp++]=hx[acc[b]&0xfu]; }
+    mask[mp]=0;
+    IOLog("NATIVE_LEGACY_FGRID: seq=%u side=%c grid=%ux%u cell=%llux%llu bright=%u/%u data=%s mask=%s\n",
+          seq,side,GY,GX,(unsigned long long)cellY,(unsigned long long)cellX,bright,TOT,data,mask);
+}
 static inline bool nativeBgra(uint32_t format,uint32_t planes) {
     return (format==0x42475241 && !planes) || (format==0x26424741 && planes<=1) ||
            (format==0x62336138 && planes==2);   // H274: 'b3a8', two-plane wide colour
@@ -789,6 +839,13 @@ public:
                   (unsigned long long)stored,
                   (unsigned long long)((nowTick-kickStart)/24));
         }
+        /* H762 FGRID: snapshot BOTH sides of this very frame's copy. The dst read happens
+         * after the dsb above, so it reflects THIS copy; treat it as GOP-buffer content,
+         * not physical-panel confirmation. */
+        {const volatile unsigned char *sva=reinterpret_cast<const volatile unsigned char *>(source->getVirtualAddress());
+         const volatile unsigned char *dva=reinterpret_cast<const volatile unsigned char *>(bootMapping->getVirtualAddress());
+         native_legacy_fgrid(sva,(uint64_t)source->getLength(),(uint64_t)sourceStride,dva,(uint64_t)bootMapping->getLength(),(uint64_t)video.v_rowBytes,width,height,sourceFormat,(uint32_t)native_legacy_swap_seq(),'s');
+         native_legacy_fgrid(sva,(uint64_t)source->getLength(),(uint64_t)sourceStride,dva,(uint64_t)bootMapping->getLength(),(uint64_t)video.v_rowBytes,width,height,sourceFormat,(uint32_t)native_legacy_swap_seq(),'d');}
         /* H272r: read back what is actually in the scanout right now - numeric proof of
          * who wrote last, independent of whatever the console decided to draw. */
         {
