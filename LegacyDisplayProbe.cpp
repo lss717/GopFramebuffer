@@ -680,6 +680,26 @@ static IOReturn wrappedExternal(IOUserClient *client,uint32_t selector,IOExterna
             IOLog("NATIVE_LEGACY: client sel72 arrive pid=%d n=%u tid=%llu status=%x\n",
                   stat->pid,(unsigned)stat->calls,a72_kt?(unsigned long long)thread_tid(a72_kt):0ULL,(unsigned)status);
         }
+        if(selector==88 && seen<=4) {
+            /* H749: the native s_map_display_type reply is the value CA uses to decide
+             * whether this display can carry timing (all zero on our port).  Log the
+             * scalar contract GUARDED, exactly like the sel3 census. */
+            const unsigned inc2=args?args->scalarInputCount:0,outc2=args?args->scalarOutputCount:0;
+            IOLog("NATIVE_LEGACY: sel88 io in=%llx,%llx outc=%u out0=%llx out1=%llx status=%x\n",
+                (unsigned long long)(inc2>0&&args->scalarInput?args->scalarInput[0]:0),
+                (unsigned long long)(inc2>1&&args->scalarInput?args->scalarInput[1]:0),
+                outc2,
+                (unsigned long long)(outc2>0&&args->scalarOutput?args->scalarOutput[0]:0),
+                (unsigned long long)(outc2>1&&args->scalarOutput?args->scalarOutput[1]:0),
+                (unsigned)status);
+            static bool propsDumped;
+            if(!propsDumped){
+                propsDumped=true;
+                char pb[4096];unsigned len=native_legacy_properties_now(pb,sizeof pb);
+                IOLog("NATIVE_LEGACY_PROPS: len=%u\n",len);
+                for(unsigned o=0;o<len;o+=256){unsigned n=len-o<256?len-o:256;char line[257];memcpy(line,pb+o,n);line[n]=0;IOLog("NATIVE_LEGACY_PROPS: off=%u %s\n",o,line);}
+            }
+        }
         if(stat->calls<=64) {
             struct thread *sq_kt=current_thread();
             IOLog("NATIVE_LEGACY: client seq pid=%d n=%u tid=%llu selector=%u status=%x\n",
