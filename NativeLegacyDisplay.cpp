@@ -198,7 +198,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         // counters - "no swap" stops being an absence of rows and becomes an
         // observed zero; arms/sent/idle separate unregistered, registered-
         // untriggered and triggered states on one line.
-        if(progressSeconds%10==0){unsigned bh=0;unsigned long long bs=0,ba=0,bi=0;native_legacy_vsync_counts(&bh,&bs,&ba,&bi);IOLog("NATIVE_LEGACY: beat sec=%u retire=%u vsync hz=%u arms=%llu sent=%llu idle=%llu\n",progressSeconds,native_legacy_retirement_calls,bh,ba,bs,bi);}
+        if(progressSeconds%10==0){unsigned bh=0;unsigned long long bs=0,ba=0,bi=0;native_legacy_vsync_counts(&bh,&bs,&ba,&bi);/* H748: direct gate states from `this` (no inference layer): t=timer created, a=currently armed, w=client queue head non-null (vsyncWanted). The arms/sent/idle counters alone could not separate never-registered from registered-then-removed. */IOLog("NATIVE_LEGACY: beat sec=%u retire=%u vsync hz=%u arms=%llu sent=%llu idle=%llu t=%u a=%u w=%u\n",progressSeconds,native_legacy_retirement_calls,bh,ba,bs,bi,vsyncTimer?1u:0u,vsyncArmed?1u:0u,vsyncWanted()?1u:0u);}
         progress(progressSeconds,900);
         progressTimer->wakeAtTime(mach_absolute_time()+19200000ULL);
     }
@@ -810,6 +810,11 @@ public:
              const uint64_t sstride4=sourceStride/4;
              uint32_t same=0,diff=0,firstd=0xffffffffu,zs=0,zd=0,nz=0,fnz=0;
              uint32_t s0=0,d0=0,sM=0,dM=0,sB=0,dB=0;
+             /* H748: capture the first three differing grid points with both
+              * values.  H747L showed diff 2-29 with src all-zero (zs=256): the
+              * scanout alone carries non-zero pixels there - values decide
+              * progress-bar/pattern residue vs any real presentation. */
+             uint32_t dyy[3]={0xffffffffu,0xffffffffu,0xffffffffu},dxx[3]={},dsv[3]={},ddv[3]={};unsigned dn=0;
              if(src && sstride4){
                  for(unsigned sy=0;sy<16;sy++)for(unsigned sx=0;sx<16;sx++){
                      uint32_t yy=(uint32_t)(((uint64_t)height*(2*sy+1))/32);
@@ -820,13 +825,14 @@ public:
                      else {++nz;if(!fnz)fnz=yy*65536u+xx;}
                      if(!dv)zd++;
                      if(sv==dv)same++;
-                     else {diff++;if(firstd==0xffffffffu)firstd=yy*65536u+xx;}
+                     else {diff++;if(firstd==0xffffffffu)firstd=yy*65536u+xx;if(dn<3){dyy[dn]=yy;dxx[dn]=xx;dsv[dn]=sv;ddv[dn]=dv;++dn;}}
                      if(sy==0&&sx==0){s0=sv;d0=dv;}
                      if(sy==8&&sx==8){sM=sv;dM=dv;}
                      if(sy==15&&sx==15){sB=sv;dB=dv;}
                  }
                  IOLog("NATIVE_LEGACY_SAMPLE: same=%u diff=%u first=%u zs=%u zd=%u nz=%u fnz=%ux%u s0=%08x d0=%08x sM=%08x dM=%08x sB=%08x dB=%08x\n",
                      same,diff,firstd,zs,zd,nz,fnz>>16,fnz&0xffffu,s0,d0,sM,dM,sB,dB);
+                 for(unsigned q=0;q<dn;q++)IOLog("NATIVE_LEGACY_SDIFF: p%u=%ux%u s=%08x d=%08x\n",q,dyy[q],dxx[q],dsv[q],ddv[q]);
                  native_legacy_surface_scan(reinterpret_cast<uintptr_t>(surface),zs,256u,fnz);
              }}
         }
