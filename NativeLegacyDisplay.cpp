@@ -573,7 +573,12 @@ public:
         // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when sheng-vsync asks for more.
         unsigned hz=0;PE_parse_boot_argn("sheng-vsync",&hz,sizeof(hz));
         IOLog("NATIVE_LEGACY: vsync bootarg hz=%u primary=%d\n",hz,primary?1:0);
-        if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
+        /* H750: publish at 60 too.  H749 ground truth: with sheng-vsync=60 the service XML never gained
+ * IOMFBDisplayRefresh (full dump at stamp 368), CAWindowServerDisplay keeps all seven timing ivars zero
+ * (G60+H748), and selector 72 never arrives — the "render server falls back to its own 1/60 heartbeat"
+ * assumption of int-210 does not hold on this port.  Same bound original setDisplayRefreshProperties,
+ * only the hz condition opens; >60 and <60 behavior unchanged. */
+        if(primary && hz>=60 && hz<=240)native_legacy_set_refresh_properties(this);
         // H140: backboardd registers an IOPropertyMatch notification on
         // "backlight-control" and only then brings up the display path.
         // Publish it before the service becomes visible.
