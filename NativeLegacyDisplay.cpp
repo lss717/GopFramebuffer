@@ -28,7 +28,7 @@ extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surfa
 extern "C" uint32_t native_legacy_surface_format(OSObject *),native_legacy_surface_planes(OSObject *);
 extern "C" void native_legacy_frame_observed(unsigned kind,uint64_t count,uint64_t minx,uint64_t miny,uint64_t maxx,uint64_t maxy);
 extern "C" void native_legacy_frame_colors_observed(const uint32_t *colors,const uint64_t *counts,uint64_t other);
-extern "C" void native_legacy_surface_record(uintptr_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
+extern "C" void native_legacy_surface_record(uintptr_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t,uint32_t);
 extern "C" uint32_t native_legacy_surface_id(OSObject *);
 extern "C" uint64_t native_legacy_probe_now_us(void);
 extern "C" unsigned native_legacy_swap_seq(void);
@@ -831,7 +831,17 @@ public:
              }}
         }
                 {uint32_t sid=native_legacy_surface_id(surface);
-                native_legacy_surface_record(reinterpret_cast<uintptr_t>(surface), (uint32_t)native_legacy_surface_width(surface), (uint32_t)native_legacy_surface_height(surface), sourceFormat, native_legacy_surface_planes(surface), sid);
+                /* H747F: verifiable transfer identity for the swap buffer. Only
+                 * SUPPORTED IOMemoryDescriptor APIs on the already-mapped source
+                 * (never a guessed offset): kernel map address, mapped length, and
+                 * the first physical segment. Correlation limit: kva/seg identify
+                 * THIS buffer for this boot inside the kernel; they are NOT the
+                 * userland IOSurfaceID. */
+                uint64_t kva=(uint64_t)source->getAddress();
+                uint64_t mlen=(uint64_t)source->getLength();
+                IOByteCount seglen=0;
+                uint64_t seg1=(uint64_t)source->getPhysicalSegment(0,&seglen,0);
+                native_legacy_surface_record(reinterpret_cast<uintptr_t>(surface), (uint32_t)native_legacy_surface_width(surface), (uint32_t)native_legacy_surface_height(surface), sourceFormat, native_legacy_surface_planes(surface), sid, kva, mlen, seg1, (uint32_t)seglen);
                 }
         OSSafeReleaseNULL(source);transferred=true;
         native_legacy_transfer_observed(kIOReturnSuccess,request,length);

@@ -202,7 +202,7 @@ static void acceptSurfaceObserved(uintptr_t ptr) {
             (void*)ptr,pid,r->comm,(unsigned long long)r->stid,(unsigned long long)r->first_us);
     }
 }
-extern "C" void native_legacy_surface_record(uintptr_t ptr,uint32_t w,uint32_t h,uint32_t fmt,uint32_t planes,uint32_t v9c) {
+extern "C" void native_legacy_surface_record(uintptr_t ptr,uint32_t w,uint32_t h,uint32_t fmt,uint32_t planes,uint32_t v9c,uint64_t kva,uint64_t mlen,uint64_t seg1,uint32_t seglen) {
     SurfaceReg *r=surfaceRegSlot(ptr,true);
     if(!r||r->dims)return;
     r->dims=1;r->w=w;r->h=h;r->fmt=fmt;r->planes=planes;r->v9c=v9c;
@@ -216,8 +216,8 @@ extern "C" void native_legacy_surface_record(uintptr_t ptr,uint32_t w,uint32_t h
     memcpy(&cA0,(const unsigned char*)ptr+0xa0,4);
     memcpy(&cA4,(const unsigned char*)ptr+0xa4,4);
     memcpy(&cA8,(const unsigned char*)ptr+0xa8,4);
-    IOLog("NATIVE_SURF: dims ptr=%p %ux%u fmt=%u planes=%u submits=%u id9c=0x%x cand=0x%x/0x%x/0x%x\n",
-        (void*)ptr,w,h,fmt,planes,r->submits,r->v9c,cA0,cA4,cA8);
+    IOLog("NATIVE_SURF: dims ptr=%p %ux%u fmt=%u planes=%u submits=%u id9c=0x%x cand=0x%x/0x%x/0x%x kva=%llx len=%llx seg=%llx/%u\n",
+        (void*)ptr,w,h,fmt,planes,r->submits,r->v9c,cA0,cA4,cA8,kva,mlen,seg1,seglen);
 }
 extern "C" void native_legacy_surface_scan(uintptr_t ptr,uint32_t zs,uint32_t total,uint32_t first_nz_yx) {
     SurfaceReg *r=surfaceRegSlot(ptr,true);
