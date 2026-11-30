@@ -102,9 +102,9 @@ static void native_legacy_fgrid(const volatile unsigned char *src,uint64_t srcLe
     if(fmt!=0x42475241u) return;
     if(w<200u||h<200u) return;
     unsigned &seen=(side=='s'?seenS:seenD);
-    if(seen>=48u) return;
+    if(seen>=48u) return;                 /* cap counts EMITTED lines only (H762 bug: it counted gate rejections and shut the probe off before seq=128 could fire) */
+    if(seen>=12u && (seq%128u)!=0u) return;
     ++seen;
-    if(seen>12u && (seq%128u)!=0u) return;
     const volatile unsigned char *p=(side=='s')?src:dst;
     uint64_t len=(side=='s')?srcLen:dstLen;
     uint64_t stride=(side=='s')?srcStride:dstStride;
