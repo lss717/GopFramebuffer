@@ -494,6 +494,14 @@ bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *memory,uint64_t s
 void native_legacy_gpu_fallback_observed(int status) {
     native_legacy_gpu_last_status=(uint32_t)status;native_legacy_gpu_fallbacks=native_legacy_gpu_fallbacks+1;
 }
+/* H776: latch + CPU tally live here (STATUS 597). Presented generation is
+ * read straight off the display object next to the existing retirement audit,
+ * so the trigger is the real completion event, not swap acceptance. */
+extern "C" volatile uint32_t native_overlay_retired;
+extern "C" volatile uint32_t native_cpu_seen_mask;
+extern "C" void native_console_panel_handover(void);
+extern "C" unsigned int cpu_number(void);
+
 __attribute__((noinline)) void native_legacy_retirement_observed(IOService *display) {
     const unsigned char *bytes=reinterpret_cast<const unsigned char *>(display);
     uint64_t current=0,pending=0;uint32_t completed=0,presented=0,frames=0;
@@ -509,6 +517,12 @@ __attribute__((noinline)) void native_legacy_retirement_observed(IOService *disp
         native_legacy_vsync_counts(&hz,&sent,&arms,&idle);
         IOLog("NATIVE_LEGACY: vsync hz=%u arms=%llu sent=%llu idle=%llu at=%u\n",hz,arms,sent,idle,completed);
         native_ctxreq_dump(completed);}
+    native_cpu_seen_mask|=(1u<<(cpu_number()&31u));
+    if(!native_overlay_retired && presented && completed){
+        native_overlay_retired=1;
+        native_console_panel_handover();
+        IOLog("NATIVE_OVERLAY: panel handed over done=%u presented=%u frames=%u\n",completed,presented,frames);
+    }
     native_legacy_retired_current=current;native_legacy_retired_pending=pending;
     native_legacy_retired_generation=completed;native_legacy_presented_generation=presented;native_legacy_retired_frames=frames;
     native_legacy_retirement_calls=native_legacy_retirement_calls+1;

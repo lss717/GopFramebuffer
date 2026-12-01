@@ -1415,3 +1415,8 @@ void boot_progress_cancel_scanout(void) {}
 void boot_progress_stage(const char *) {}
 int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) { return 0; }
 }
+
+/* H776: overlay retirement latch and the CPU-seen bitmask (declared extern in
+ * NativeLegacyDisplay.cpp / LegacyDisplayProbe.cpp). */
+volatile uint32_t native_overlay_retired;
+volatile uint32_t native_cpu_seen_mask;

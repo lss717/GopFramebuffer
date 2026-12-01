@@ -45,6 +45,20 @@ extern "C" volatile uint32_t native_legacy_transfer_calls;
 extern "C" volatile int native_legacy_client_status;
 extern "C" char native_legacy_client_comm[64];
 extern "C" volatile uint32_t native_cpu_freq_state;
+
+/* H776: overlay retirement + CPU observation (STATUS 597/614). The latch is
+ * set once by the retirement observer when a real copy frame reports a
+ * non-zero presented generation; from then on the four 128x128 diagnostic
+ * cells are no longer painted and the framebuffer text sink is handed to the
+ * display path. The five 16x16 status cells and the serial/h103 log paths are
+ * deliberately untouched. native_cpu_seen_mask tallies cpu_number() at probe
+ * entries so "how many cores actually run" is measured, not assumed. */
+extern "C" volatile uint32_t native_overlay_retired;
+extern "C" volatile uint32_t native_cpu_seen_mask;
+extern "C" void native_console_panel_handover(void);
+extern "C" unsigned int cpu_number(void);
+extern "C" unsigned int ml_get_cpu_count(void);
+extern "C" unsigned int ml_get_cpu_number_type(int cluster_type,bool logical,bool available);
 // H210: resample the OSM state from the 1 Hz heartbeat before repainting.
 extern "C" void sheng_cpufreq_tick(void);
 extern "C" volatile uint32_t native_h103_slot_state;
@@ -248,7 +262,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         // counters - "no swap" stops being an absence of rows and becomes an
         // observed zero; arms/sent/idle separate unregistered, registered-
         // untriggered and triggered states on one line.
-        if(progressSeconds%10==0){unsigned bh=0;unsigned long long bs=0,ba=0,bi=0;native_legacy_vsync_counts(&bh,&bs,&ba,&bi);/* H748: direct gate states from `this` (no inference layer): t=timer created, a=currently armed, w=client queue head non-null (vsyncWanted). The arms/sent/idle counters alone could not separate never-registered from registered-then-removed. */IOLog("NATIVE_LEGACY: beat sec=%u retire=%u vsync hz=%u arms=%llu sent=%llu idle=%llu t=%u a=%u w=%u\n",progressSeconds,native_legacy_retirement_calls,bh,ba,bs,bi,vsyncTimer?1u:0u,vsyncArmed?1u:0u,vsyncWanted()?1u:0u);}
+        if(progressSeconds%10==0){unsigned bh=0;unsigned long long bs=0,ba=0,bi=0;native_legacy_vsync_counts(&bh,&bs,&ba,&bi);/* H748: direct gate states from `this` (no inference layer): t=timer created, a=currently armed, w=client queue head non-null (vsyncWanted). The arms/sent/idle counters alone could not separate never-registered from registered-then-removed. */native_cpu_seen_mask|=(1u<<(cpu_number()&31u));IOLog("NATIVE_LEGACY: beat sec=%u retire=%u vsync hz=%u arms=%llu sent=%llu idle=%llu t=%u a=%u w=%u cpus=%u avail=%u seen=0x%x overlay=%u\n",progressSeconds,native_legacy_retirement_calls,bh,ba,bs,bi,vsyncTimer?1u:0u,vsyncArmed?1u:0u,vsyncWanted()?1u:0u,ml_get_cpu_count(),ml_get_cpu_number_type(0,true,true),native_cpu_seen_mask,native_overlay_retired);}
         progress(progressSeconds,900);
         progressTimer->wakeAtTime(mach_absolute_time()+19200000ULL);
     }
@@ -440,6 +454,9 @@ public:
         uint32_t progressColor=native_legacy_swap_validation_calls?purple:
                                 (native_legacy_transfer_calls?white:black);
         uint32_t x0=w-2*panel,y0=0;
+        /* H776: retired after the first presented frame - the four big cells
+         * stop, everything else in this function keeps running. */
+        if(!native_overlay_retired) {
         fill(x0,y0,panel,panel,stageColor);
         fill(x0+panel,y0,panel,panel,clientColor);
         fill(x0,y0+panel,panel,panel,callsColor);
@@ -451,6 +468,7 @@ public:
         else if(native_boot_flags&128)ikColor=orange;
         fill(x0+panel,y0+panel,panel,panel/2,progressColor);
         fill(x0+panel,y0+panel+panel/2,panel,panel/2,ikColor);
+        }
         static uint32_t blink;
         // The three 16x16 status cells sit at the top-left corner.
         // Left to right: CPU frequency, A540 accelerator, heartbeat.
