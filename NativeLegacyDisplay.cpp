@@ -60,6 +60,16 @@ extern "C" void native_console_panel_handover(void);
 /* H776: helper so every translation unit can tally the executing CPU without
  * pulling the kernel's cpu_number() prototype into its own include set. */
 extern "C" void native_cpu_observe_here(void);
+
+/* H777 stage 0 (SMP audit doc, STATUS 619): read the ArmCpu SMP bookkeeping -
+ * these globals exist in every build because ArmCpu is in the archive list.
+ * Pure observation: no new work, no locks, one row per 60 s. */
+extern "C" volatile uint32_t armcpu_registered, armcpu_gic_ready, armcpu_smp_requested, armcpu_smp_running, armcpu_smp_conduit, armcpu_boot_mpidr;
+extern "C" volatile uint32_t armcpu_smp_step[8], armcpu_smp_fail[8], armcpu_smp_mpidr[8], armcpu_smp_seen_mpidr[8];
+extern "C" volatile int32_t armcpu_smp_psci_rc[8];
+extern "C" volatile uint64_t armcpu_ipi_sent, armcpu_ipi_interrupts;
+extern "C" volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];
+extern "C" unsigned int ml_get_max_cpu_number(void);
 // H210: resample the OSM state from the 1 Hz heartbeat before repainting.
 extern "C" void sheng_cpufreq_tick(void);
 extern "C" volatile uint32_t native_h103_slot_state;
@@ -263,7 +273,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         // counters - "no swap" stops being an absence of rows and becomes an
         // observed zero; arms/sent/idle separate unregistered, registered-
         // untriggered and triggered states on one line.
-        if(progressSeconds%10==0){unsigned bh=0;unsigned long long bs=0,ba=0,bi=0;native_legacy_vsync_counts(&bh,&bs,&ba,&bi);/* H748: direct gate states from `this` (no inference layer): t=timer created, a=currently armed, w=client queue head non-null (vsyncWanted). The arms/sent/idle counters alone could not separate never-registered from registered-then-removed. */native_cpu_observe_here();IOLog("NATIVE_LEGACY: beat sec=%u retire=%u vsync hz=%u arms=%llu sent=%llu idle=%llu t=%u a=%u w=%u cpus=%u avail=%u seen=0x%x overlay=%u\n",progressSeconds,native_legacy_retirement_calls,bh,ba,bs,bi,vsyncTimer?1u:0u,vsyncArmed?1u:0u,vsyncWanted()?1u:0u,ml_get_cpu_count(),ml_get_cpu_number_type(CLUSTER_TYPE_SMP,true,true),native_cpu_seen_mask,native_overlay_retired);}
+        if(progressSeconds%10==0){unsigned bh=0;unsigned long long bs=0,ba=0,bi=0;native_legacy_vsync_counts(&bh,&bs,&ba,&bi);/* H748: direct gate states from `this` (no inference layer): t=timer created, a=currently armed, w=client queue head non-null (vsyncWanted). The arms/sent/idle counters alone could not separate never-registered from registered-then-removed. */if(progressSeconds%60==0){IOLog("NATIVE_SMP_STATE: present=%u max=%u online=%u pre=%u reg=%u gic=%u req=%u run=%u con=%u ipiS=%llu ipiR=%llu step=%u,%u,%u,%u rc=%d,%d,%d,%d fail=%u,%u,%u,%u boot_mpidr=%x want=%x,%x,%x,%x seen=%x,%x,%x,%x tmr=%u,%u,%u,%u sgi=%u,%u,%u,%u\n",ml_get_cpu_count(),ml_get_max_cpu_number(),ml_get_cpu_number_type(CLUSTER_TYPE_SMP,true,true),ml_get_cpu_number_type(CLUSTER_TYPE_SMP,true,false),armcpu_registered,armcpu_gic_ready,armcpu_smp_requested,armcpu_smp_running,armcpu_smp_conduit,armcpu_ipi_sent,armcpu_ipi_interrupts,armcpu_smp_step[0],armcpu_smp_step[1],armcpu_smp_step[2],armcpu_smp_step[3],armcpu_smp_psci_rc[0],armcpu_smp_psci_rc[1],armcpu_smp_psci_rc[2],armcpu_smp_psci_rc[3],armcpu_smp_fail[0],armcpu_smp_fail[1],armcpu_smp_fail[2],armcpu_smp_fail[3],armcpu_boot_mpidr,armcpu_smp_mpidr[0],armcpu_smp_mpidr[1],armcpu_smp_mpidr[2],armcpu_smp_mpidr[3],armcpu_smp_seen_mpidr[0],armcpu_smp_seen_mpidr[1],armcpu_smp_seen_mpidr[2],armcpu_smp_seen_mpidr[3],armcpu_core_timer[0],armcpu_core_timer[1],armcpu_core_timer[2],armcpu_core_timer[3],armcpu_core_sgi[0],armcpu_core_sgi[1],armcpu_core_sgi[2],armcpu_core_sgi[3]);}
+        native_cpu_observe_here();IOLog("NATIVE_LEGACY: beat sec=%u retire=%u vsync hz=%u arms=%llu sent=%llu idle=%llu t=%u a=%u w=%u cpus=%u avail=%u seen=0x%x overlay=%u\n",progressSeconds,native_legacy_retirement_calls,bh,ba,bs,bi,vsyncTimer?1u:0u,vsyncArmed?1u:0u,vsyncWanted()?1u:0u,ml_get_cpu_count(),ml_get_cpu_number_type(CLUSTER_TYPE_SMP,true,true),native_cpu_seen_mask,native_overlay_retired);}
         progress(progressSeconds,900);
         progressTimer->wakeAtTime(mach_absolute_time()+19200000ULL);
     }
