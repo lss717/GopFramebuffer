@@ -56,9 +56,10 @@ extern "C" volatile uint32_t native_cpu_freq_state;
 extern "C" volatile uint32_t native_overlay_retired;
 extern "C" volatile uint32_t native_cpu_seen_mask;
 extern "C" void native_console_panel_handover(void);
-extern "C" unsigned int cpu_number(void);
-extern "C" unsigned int ml_get_cpu_count(void);
-extern "C" unsigned int ml_get_cpu_number_type(int cluster_type,bool logical,bool available);
+
+/* H776: helper so every translation unit can tally the executing CPU without
+ * pulling the kernel's cpu_number() prototype into its own include set. */
+extern "C" void native_cpu_observe_here(void);
 // H210: resample the OSM state from the 1 Hz heartbeat before repainting.
 extern "C" void sheng_cpufreq_tick(void);
 extern "C" volatile uint32_t native_h103_slot_state;
@@ -262,7 +263,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         // counters - "no swap" stops being an absence of rows and becomes an
         // observed zero; arms/sent/idle separate unregistered, registered-
         // untriggered and triggered states on one line.
-        if(progressSeconds%10==0){unsigned bh=0;unsigned long long bs=0,ba=0,bi=0;native_legacy_vsync_counts(&bh,&bs,&ba,&bi);/* H748: direct gate states from `this` (no inference layer): t=timer created, a=currently armed, w=client queue head non-null (vsyncWanted). The arms/sent/idle counters alone could not separate never-registered from registered-then-removed. */native_cpu_seen_mask|=(1u<<(cpu_number()&31u));IOLog("NATIVE_LEGACY: beat sec=%u retire=%u vsync hz=%u arms=%llu sent=%llu idle=%llu t=%u a=%u w=%u cpus=%u avail=%u seen=0x%x overlay=%u\n",progressSeconds,native_legacy_retirement_calls,bh,ba,bs,bi,vsyncTimer?1u:0u,vsyncArmed?1u:0u,vsyncWanted()?1u:0u,ml_get_cpu_count(),ml_get_cpu_number_type(0,true,true),native_cpu_seen_mask,native_overlay_retired);}
+        if(progressSeconds%10==0){unsigned bh=0;unsigned long long bs=0,ba=0,bi=0;native_legacy_vsync_counts(&bh,&bs,&ba,&bi);/* H748: direct gate states from `this` (no inference layer): t=timer created, a=currently armed, w=client queue head non-null (vsyncWanted). The arms/sent/idle counters alone could not separate never-registered from registered-then-removed. */native_cpu_observe_here();IOLog("NATIVE_LEGACY: beat sec=%u retire=%u vsync hz=%u arms=%llu sent=%llu idle=%llu t=%u a=%u w=%u cpus=%u avail=%u seen=0x%x overlay=%u\n",progressSeconds,native_legacy_retirement_calls,bh,ba,bs,bi,vsyncTimer?1u:0u,vsyncArmed?1u:0u,vsyncWanted()?1u:0u,ml_get_cpu_count(),ml_get_cpu_number_type(0,true,true),native_cpu_seen_mask,native_overlay_retired);}
         progress(progressSeconds,900);
         progressTimer->wakeAtTime(mach_absolute_time()+19200000ULL);
     }
@@ -391,6 +392,9 @@ public:
         panelPixels(1, (uint64_t)w * h);
         panelWriteRecord(1,0,h-1);   /* H625: a panic fill covers the whole panel */
     }
+
+extern "C" void native_cpu_observe_here(void){ volatile unsigned cn; cn=cpu_number(); native_cpu_seen_mask |= (1u << (cn & 31u)); }
+
     int drawTestPattern() {
         panelEnter(4);
         if(!bootMapping) { panelEarly(4); return 0; }

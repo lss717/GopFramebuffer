@@ -500,7 +500,7 @@ void native_legacy_gpu_fallback_observed(int status) {
 extern "C" volatile uint32_t native_overlay_retired;
 extern "C" volatile uint32_t native_cpu_seen_mask;
 extern "C" void native_console_panel_handover(void);
-extern "C" unsigned int cpu_number(void);
+extern "C" void native_cpu_observe_here(void);
 
 __attribute__((noinline)) void native_legacy_retirement_observed(IOService *display) {
     const unsigned char *bytes=reinterpret_cast<const unsigned char *>(display);
@@ -517,7 +517,7 @@ __attribute__((noinline)) void native_legacy_retirement_observed(IOService *disp
         native_legacy_vsync_counts(&hz,&sent,&arms,&idle);
         IOLog("NATIVE_LEGACY: vsync hz=%u arms=%llu sent=%llu idle=%llu at=%u\n",hz,arms,sent,idle,completed);
         native_ctxreq_dump(completed);}
-    native_cpu_seen_mask|=(1u<<(cpu_number()&31u));
+    native_cpu_observe_here();
     if(!native_overlay_retired && presented && completed){
         native_overlay_retired=1;
         native_console_panel_handover();
