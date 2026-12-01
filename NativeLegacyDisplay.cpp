@@ -393,8 +393,6 @@ public:
         panelWriteRecord(1,0,h-1);   /* H625: a panic fill covers the whole panel */
     }
 
-extern "C" void native_cpu_observe_here(void){ volatile unsigned cn; cn=cpu_number(); native_cpu_seen_mask |= (1u << (cn & 31u)); }
-
     int drawTestPattern() {
         panelEnter(4);
         if(!bootMapping) { panelEarly(4); return 0; }
@@ -1156,3 +1154,7 @@ extern "C" void native_legacy_slot_cell(void) {if(gTestDisplay)gTestDisplay->dra
 extern "C" void native_legacy_usb_cell(void) {if(gTestDisplay)gTestDisplay->drawUsbCell();}
 IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}
 extern "C" void native_legacy_gpu_complete(void *display,int status) {if(display)static_cast<NativeLegacyDisplay *>(display)->gpuComplete(status);}
+
+/* H776: file-scope CPU tally helper (STATUS 614) - keeps the kernel's
+ * cpu_number() prototype confined to this translation unit. */
+extern "C" void native_cpu_observe_here(void){ native_cpu_seen_mask |= (1u << (cpu_number() & 31u)); }
