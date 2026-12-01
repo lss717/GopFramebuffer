@@ -69,7 +69,8 @@ extern "C" volatile uint32_t armcpu_smp_step[8], armcpu_smp_fail[8], armcpu_smp_
 extern "C" volatile int32_t armcpu_smp_psci_rc[8];
 extern "C" volatile uint64_t armcpu_ipi_sent, armcpu_ipi_interrupts;
 extern "C" volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];
-extern "C" unsigned int ml_get_max_cpu_number(void);
+/* ml_get_max_cpu_number()/ml_get_cpu_count() come from <machine/machine_routines.h>
+ * (int return) - re-declaring them here breaks the compile, same trap as cpu_number(). */
 // H210: resample the OSM state from the 1 Hz heartbeat before repainting.
 extern "C" void sheng_cpufreq_tick(void);
 extern "C" volatile uint32_t native_h103_slot_state;
