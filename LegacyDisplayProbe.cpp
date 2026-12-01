@@ -879,6 +879,10 @@ void native_legacy_display_probe(void) {
         iogpuStatus=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily");
         IOLog("NATIVE_LEGACY: iogpu load status=%d accelerator=%u\n",iogpuStatus,accelerator);
     }
+    /* H764: arm the cheeseburger touch bring-up in its own metaclass window
+     * (weak: builds without NativeTouchSyna keep linking). */
+    {extern "C" void native_touch_syna_probe(void) __attribute__((weak));
+     if(&native_touch_syna_probe)native_touch_syna_probe();}
     void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     IOLog("NATIVE_LEGACY: preModLoad handle=%p\n",handle);
     if(!handle){native_legacy_display_checkpoint();return;}
