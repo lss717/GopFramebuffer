@@ -859,6 +859,7 @@ __attribute__((noreturn,noinline)) void native_legacy_backend_guard(unsigned slo
       native_legacy_prepare_reason,native_legacy_prepare_attempts);
 }
 void native_legacy_display_probe(void);
+extern "C" void native_touch_syna_probe(void) __attribute__((weak));
 void native_legacy_display_probe(void) {
     // The registration path and optional original-userclient inspection both
     // reach this boot-thread entry. Run class constructors only once; a second
@@ -881,8 +882,7 @@ void native_legacy_display_probe(void) {
     }
     /* H764: arm the cheeseburger touch bring-up in its own metaclass window
      * (weak: builds without NativeTouchSyna keep linking). */
-    {extern "C" void native_touch_syna_probe(void) __attribute__((weak));
-     if(&native_touch_syna_probe)native_touch_syna_probe();}
+    if(&native_touch_syna_probe)native_touch_syna_probe();
     void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     IOLog("NATIVE_LEGACY: preModLoad handle=%p\n",handle);
     if(!handle){native_legacy_display_checkpoint();return;}
