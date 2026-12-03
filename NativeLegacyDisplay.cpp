@@ -1196,7 +1196,7 @@ extern "C" void native_legacy_gpu_complete(void *display,int status) {if(display
  * kernel's cpu_number() prototype confined to this translation unit. The
  * mask records distinct callbacks; the per-core sample counters show
  * cumulative scheduled execution after every 10 s heartbeat. */
-extern "C" volatile uint32_t native_cpu_samples[8];
+extern "C" volatile uint32_t native_cpu_samples[8] = {};
 extern "C" void native_cpu_observe_here(void){
     const unsigned cpu = cpu_number() & 31u;
     if(cpu >= 8u) return;
