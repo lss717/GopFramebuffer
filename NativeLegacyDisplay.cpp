@@ -62,6 +62,8 @@ extern "C" void native_console_panel_handover(void);
  * pulling the kernel's cpu_number() prototype into its own include set. */
 extern "C" void native_cpu_observe_here(void);
 
+extern "C" void native_smp_snapshot(void);
+
 /* H777 stage 0 (SMP audit doc, STATUS 619): read the ArmCpu SMP bookkeeping -
  * these globals exist in every build because ArmCpu is in the archive list.
  * Pure observation: no new work, no locks, one summary per 60 s. */
@@ -70,6 +72,33 @@ extern "C" volatile uint32_t armcpu_smp_step[8], armcpu_smp_fail[8], armcpu_smp_
 extern "C" volatile int32_t armcpu_smp_psci_rc[8];
 extern "C" volatile uint64_t armcpu_ipi_sent, armcpu_ipi_interrupts;
 extern "C" volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];
+
+extern "C" void native_smp_snapshot(void) {
+    IOLog("NATIVE_SMP_STATE: present=%u max=%u online=%u pre=%u reg=%u gic=%u req=%u run=%u con=%u ipiS=%llu ipiR=%llu boot_mpidr=%x seen_mask=0x%x\n",
+          ml_get_cpu_count(),ml_get_max_cpu_number(),ml_get_cpu_number_type(CLUSTER_TYPE_SMP,true,true),
+          ml_get_cpu_number_type(CLUSTER_TYPE_SMP,true,false),armcpu_registered,armcpu_gic_ready,
+          armcpu_smp_requested,armcpu_smp_running,armcpu_smp_conduit,armcpu_ipi_sent,armcpu_ipi_interrupts,
+          armcpu_boot_mpidr,native_cpu_seen_mask);
+    IOLog("NATIVE_SMP_STEP: id=0,1,2,3,4,5,6,7 step=%u,%u,%u,%u,%u,%u,%u,%u rc=%d,%d,%d,%d,%d,%d,%d,%d fail=%u,%u,%u,%u,%u,%u,%u,%u want=%x,%x,%x,%x,%x,%x,%x,%x\n",
+          armcpu_smp_step[0],armcpu_smp_step[1],armcpu_smp_step[2],armcpu_smp_step[3],
+          armcpu_smp_step[4],armcpu_smp_step[5],armcpu_smp_step[6],armcpu_smp_step[7],
+          armcpu_smp_psci_rc[0],armcpu_smp_psci_rc[1],armcpu_smp_psci_rc[2],armcpu_smp_psci_rc[3],
+          armcpu_smp_psci_rc[4],armcpu_smp_psci_rc[5],armcpu_smp_psci_rc[6],armcpu_smp_psci_rc[7],
+          armcpu_smp_fail[0],armcpu_smp_fail[1],armcpu_smp_fail[2],armcpu_smp_fail[3],
+          armcpu_smp_fail[4],armcpu_smp_fail[5],armcpu_smp_fail[6],armcpu_smp_fail[7],
+          armcpu_smp_mpidr[0],armcpu_smp_mpidr[1],armcpu_smp_mpidr[2],armcpu_smp_mpidr[3],
+          armcpu_smp_mpidr[4],armcpu_smp_mpidr[5],armcpu_smp_mpidr[6],armcpu_smp_mpidr[7]);
+    IOLog("NATIVE_SMP_RUN: id=0,1,2,3,4,5,6,7 seen=%x,%x,%x,%x,%x,%x,%x,%x tmr=%u,%u,%u,%u,%u,%u,%u,%u sgi=%u,%u,%u,%u,%u,%u,%u,%u sched=%u,%u,%u,%u,%u,%u,%u,%u\n",
+          armcpu_smp_seen_mpidr[0],armcpu_smp_seen_mpidr[1],armcpu_smp_seen_mpidr[2],armcpu_smp_seen_mpidr[3],
+          armcpu_smp_seen_mpidr[4],armcpu_smp_seen_mpidr[5],armcpu_smp_seen_mpidr[6],armcpu_smp_seen_mpidr[7],
+          armcpu_core_timer[0],armcpu_core_timer[1],armcpu_core_timer[2],armcpu_core_timer[3],
+          armcpu_core_timer[4],armcpu_core_timer[5],armcpu_core_timer[6],armcpu_core_timer[7],
+          armcpu_core_sgi[0],armcpu_core_sgi[1],armcpu_core_sgi[2],armcpu_core_sgi[3],
+          armcpu_core_sgi[4],armcpu_core_sgi[5],armcpu_core_sgi[6],armcpu_core_sgi[7],
+          native_cpu_samples[0],native_cpu_samples[1],native_cpu_samples[2],native_cpu_samples[3],
+          native_cpu_samples[4],native_cpu_samples[5],native_cpu_samples[6],native_cpu_samples[7]);
+}
+
 /* ml_get_max_cpu_number()/ml_get_cpu_count() come from <machine/machine_routines.h>
  * (int return) - re-declaring them here breaks the compile, same trap as cpu_number(). */
 // H210: resample the OSM state from the 1 Hz heartbeat before repainting.
@@ -275,31 +304,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         // counters - "no swap" stops being an absence of rows and becomes an
         // observed zero; arms/sent/idle separate unregistered, registered-
         // untriggered and triggered states on one line.
-        if(progressSeconds%10==0){unsigned bh=0;unsigned long long bs=0,ba=0,bi=0;native_legacy_vsync_counts(&bh,&bs,&ba,&bi);/* H748: direct gate states from `this` (no inference layer): t=timer created, a=currently armed, w=client queue head non-null (vsyncWanted). The arms/sent/idle counters alone could not separate never-registered from registered-then-removed. */if(progressSeconds%30==0){
-            IOLog("NATIVE_SMP_STATE: present=%u max=%u online=%u pre=%u reg=%u gic=%u req=%u run=%u con=%u ipiS=%llu ipiR=%llu boot_mpidr=%x seen_mask=0x%x\n",
-                  ml_get_cpu_count(),ml_get_max_cpu_number(),ml_get_cpu_number_type(CLUSTER_TYPE_SMP,true,true),
-                  ml_get_cpu_number_type(CLUSTER_TYPE_SMP,true,false),armcpu_registered,armcpu_gic_ready,
-                  armcpu_smp_requested,armcpu_smp_running,armcpu_smp_conduit,armcpu_ipi_sent,armcpu_ipi_interrupts,
-                  armcpu_boot_mpidr,native_cpu_seen_mask);
-            IOLog("NATIVE_SMP_STEP: id=0,1,2,3,4,5,6,7 step=%u,%u,%u,%u,%u,%u,%u,%u rc=%d,%d,%d,%d,%d,%d,%d,%d fail=%u,%u,%u,%u,%u,%u,%u,%u want=%x,%x,%x,%x,%x,%x,%x,%x\n",
-                  armcpu_smp_step[0],armcpu_smp_step[1],armcpu_smp_step[2],armcpu_smp_step[3],
-                  armcpu_smp_step[4],armcpu_smp_step[5],armcpu_smp_step[6],armcpu_smp_step[7],
-                  armcpu_smp_psci_rc[0],armcpu_smp_psci_rc[1],armcpu_smp_psci_rc[2],armcpu_smp_psci_rc[3],
-                  armcpu_smp_psci_rc[4],armcpu_smp_psci_rc[5],armcpu_smp_psci_rc[6],armcpu_smp_psci_rc[7],
-                  armcpu_smp_fail[0],armcpu_smp_fail[1],armcpu_smp_fail[2],armcpu_smp_fail[3],
-                  armcpu_smp_fail[4],armcpu_smp_fail[5],armcpu_smp_fail[6],armcpu_smp_fail[7],
-                  armcpu_smp_mpidr[0],armcpu_smp_mpidr[1],armcpu_smp_mpidr[2],armcpu_smp_mpidr[3],
-                  armcpu_smp_mpidr[4],armcpu_smp_mpidr[5],armcpu_smp_mpidr[6],armcpu_smp_mpidr[7]);
-            IOLog("NATIVE_SMP_RUN: id=0,1,2,3,4,5,6,7 seen=%x,%x,%x,%x,%x,%x,%x,%x tmr=%u,%u,%u,%u,%u,%u,%u,%u sgi=%u,%u,%u,%u,%u,%u,%u,%u sched=%u,%u,%u,%u,%u,%u,%u,%u\n",
-                  armcpu_smp_seen_mpidr[0],armcpu_smp_seen_mpidr[1],armcpu_smp_seen_mpidr[2],armcpu_smp_seen_mpidr[3],
-                  armcpu_smp_seen_mpidr[4],armcpu_smp_seen_mpidr[5],armcpu_smp_seen_mpidr[6],armcpu_smp_seen_mpidr[7],
-                  armcpu_core_timer[0],armcpu_core_timer[1],armcpu_core_timer[2],armcpu_core_timer[3],
-                  armcpu_core_timer[4],armcpu_core_timer[5],armcpu_core_timer[6],armcpu_core_timer[7],
-                  armcpu_core_sgi[0],armcpu_core_sgi[1],armcpu_core_sgi[2],armcpu_core_sgi[3],
-                  armcpu_core_sgi[4],armcpu_core_sgi[5],armcpu_core_sgi[6],armcpu_core_sgi[7],
-                  native_cpu_samples[0],native_cpu_samples[1],native_cpu_samples[2],native_cpu_samples[3],
-                  native_cpu_samples[4],native_cpu_samples[5],native_cpu_samples[6],native_cpu_samples[7]);
-        }
+        if(progressSeconds%10==0){unsigned bh=0;unsigned long long bs=0,ba=0,bi=0;native_legacy_vsync_counts(&bh,&bs,&ba,&bi);/* H748: direct gate states from `this` (no inference layer): t=timer created, a=currently armed, w=client queue head non-null (vsyncWanted). The arms/sent/idle counters alone could not separate never-registered from registered-then-removed. */if(progressSeconds%30==0){native_smp_snapshot();}
         native_cpu_observe_here();IOLog("NATIVE_LEGACY: beat sec=%u retire=%u vsync hz=%u arms=%llu sent=%llu idle=%llu t=%u a=%u w=%u cpus=%u avail=%u seen=0x%x overlay=%u\n",progressSeconds,native_legacy_retirement_calls,bh,ba,bs,bi,vsyncTimer?1u:0u,vsyncArmed?1u:0u,vsyncWanted()?1u:0u,ml_get_cpu_count(),ml_get_cpu_number_type(CLUSTER_TYPE_SMP,true,true),native_cpu_seen_mask,native_overlay_retired);}
         progress(progressSeconds,900);
         progressTimer->wakeAtTime(mach_absolute_time()+19200000ULL);
