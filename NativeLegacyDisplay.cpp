@@ -275,7 +275,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         // counters - "no swap" stops being an absence of rows and becomes an
         // observed zero; arms/sent/idle separate unregistered, registered-
         // untriggered and triggered states on one line.
-        if(progressSeconds%10==0){unsigned bh=0;unsigned long long bs=0,ba=0,bi=0;native_legacy_vsync_counts(&bh,&bs,&ba,&bi);/* H748: direct gate states from `this` (no inference layer): t=timer created, a=currently armed, w=client queue head non-null (vsyncWanted). The arms/sent/idle counters alone could not separate never-registered from registered-then-removed. */if(progressSeconds%60==0){
+        if(progressSeconds%10==0){unsigned bh=0;unsigned long long bs=0,ba=0,bi=0;native_legacy_vsync_counts(&bh,&bs,&ba,&bi);/* H748: direct gate states from `this` (no inference layer): t=timer created, a=currently armed, w=client queue head non-null (vsyncWanted). The arms/sent/idle counters alone could not separate never-registered from registered-then-removed. */if(progressSeconds%30==0){
             IOLog("NATIVE_SMP_STATE: present=%u max=%u online=%u pre=%u reg=%u gic=%u req=%u run=%u con=%u ipiS=%llu ipiR=%llu boot_mpidr=%x seen_mask=0x%x\n",
                   ml_get_cpu_count(),ml_get_max_cpu_number(),ml_get_cpu_number_type(CLUSTER_TYPE_SMP,true,true),
                   ml_get_cpu_number_type(CLUSTER_TYPE_SMP,true,false),armcpu_registered,armcpu_gic_ready,
