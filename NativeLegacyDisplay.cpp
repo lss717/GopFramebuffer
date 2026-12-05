@@ -22,6 +22,8 @@ extern "C" void native_legacy_swap_stage(unsigned);
 extern "C" void native_legacy_client_enter(task_t,uint32_t);
 extern "C" void native_legacy_client_observed(IOReturn,IOUserClient *);
 extern "C" void native_legacy_pm_observed(unsigned,IOReturn,unsigned long);
+extern "C" volatile uint32_t native_h868_start_diag[16];
+extern "C" volatile uint32_t native_h868_pattern_diag[16];
 extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
 extern "C" uint64_t native_legacy_surface_width(OSObject *),native_legacy_surface_height(OSObject *);
 extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);
@@ -437,13 +439,17 @@ public:
 
     int drawTestPattern() {
         panelEnter(4);
-        if(!bootMapping) { panelEarly(4); return 0; }
+        native_h868_pattern_diag[2]=native_h868_pattern_diag[2]+1;
+        if(!bootMapping) { native_h868_pattern_diag[3]=native_h868_pattern_diag[3]+1;native_h868_pattern_diag[8]=2;panelEarly(4); return 0; }
         uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
         uint64_t bytes=bootMapping->getLength();
-        if(!w || !h || !bytes || bytes<h*4)return 0;
-        uint64_t stride=bytes/h;if(stride<w*4 || (stride&3))return 0;
+        native_h868_pattern_diag[9]=w;native_h868_pattern_diag[10]=h;native_h868_pattern_diag[12]=(uint32_t)bytes;
+        if(!w || !h || !bytes || bytes<h*4){native_h868_pattern_diag[4]=native_h868_pattern_diag[4]+1;native_h868_pattern_diag[8]=3;return 0;}
+        uint64_t stride=bytes/h;native_h868_pattern_diag[11]=(uint32_t)stride;
+        if(stride<w*4 || (stride&3)){native_h868_pattern_diag[5]=native_h868_pattern_diag[5]+1;native_h868_pattern_diag[8]=4;return 0;}
         volatile uint32_t *base=reinterpret_cast<volatile uint32_t *>(bootMapping->getVirtualAddress());
-        if(!base)return 0;
+        if(!base){native_h868_pattern_diag[6]=native_h868_pattern_diag[6]+1;native_h868_pattern_diag[8]=5;return 0;}
+        native_h868_pattern_diag[7]=native_h868_pattern_diag[7]+1;native_h868_pattern_diag[8]=0;
         // Top-right 2x2 color panel. The console can overwrite it, so the UFS
         // heartbeat redraws it every ten seconds.
         uint32_t panel=128;
@@ -643,8 +649,11 @@ public:
         __asm__ volatile("dsb oshst" ::: "memory");
     }
     bool startDisplay(IOService *provider) {
+        native_h868_start_diag[0]=native_h868_start_diag[0]+1;
         IOLog("NATIVE_LEGACY: startDisplay provider=%p\n",provider);
-        if(!IOMobileFramebufferLegacy::start(provider))return false;
+        bool baseStarted=IOMobileFramebufferLegacy::start(provider);
+        native_h868_start_diag[1]=baseStarted?1:2;
+        if(!baseStarted){native_h868_start_diag[10]=1;native_h868_start_diag[11]=1;IOLog("NATIVE_H868_START: stage=base ok=0 final=failed\n");return false;}
         gTestDisplay=this;
         IOLog("NATIVE_LEGACY: base start ok primary=%u mapping=%p\n",primary,bootMapping);
         startProgress();
@@ -652,11 +661,19 @@ public:
         unsigned enabled=0;
         if(!PE_parse_boot_argn("offline-legacy-pm",&enabled,sizeof(enabled)))
             (void)PE_parse_boot_argn("-lpm",&enabled,sizeof(enabled));
-        if(!enabled)return true;
+        native_h868_start_diag[2]=enabled;
+        if(!enabled){native_h868_start_diag[10]=2;IOLog("NATIVE_H868_START: stage=done enabled=0 base=1 final=feature_off\n");return true;}
         unsigned phase=0;
         if(!PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase)))
             (void)PE_parse_boot_argn("lp",&phase,sizeof(phase));
-        if(enabled!=1 || phase!=4 || !provider || !bootMapping || !primary) {
+        native_h868_start_diag[3]=phase;
+        native_h868_start_diag[4]=provider?1:0;native_h868_start_diag[5]=bootMapping?1:0;native_h868_start_diag[6]=primary?1:0;
+        unsigned reason=(enabled!=1?1u:0u)|(phase!=4?2u:0u)|(!provider?4u:0u)|(!bootMapping?8u:0u)|(!primary?16u:0u);
+        native_h868_start_diag[11]=reason;
+        IOLog("NATIVE_H868_START: stage=args enabled=%u phase=%u provider=%u mapping=%u primary=%u reason=0x%x\n",enabled,phase,provider?1u:0u,bootMapping?1u:0u,primary?1u:0u,reason);
+        if(reason) {
+            native_h868_start_diag[10]=3;
+            IOLog("NATIVE_H868_START: stage=rejected reason=0x%x\n",reason);
             native_legacy_pm_observed(1,kIOReturnNotReady,0);IOMobileFramebufferLegacy::stop(provider);return false;
         }
         // Actual IOKit PM lifecycle for logical scanout scheduling only. GOP
@@ -665,12 +682,16 @@ public:
         static IOPMPowerState states[2]={};
         states[0].version=states[1].version=1;
         states[1].capabilityFlags=kIOPMDeviceUsable;
-        PMinit();logicalPM=initialized;
-        if(!logicalPM){native_legacy_pm_observed(1,kIOReturnNotReady,0);IOMobileFramebufferLegacy::stop(provider);return false;}
+        PMinit();logicalPM=initialized;native_h868_start_diag[7]=logicalPM?1:2;
+        IOLog("NATIVE_H868_START: stage=pm_init logical=%u\n",logicalPM?1u:0u);
+        if(!logicalPM){native_h868_start_diag[10]=4;native_h868_start_diag[11]|=32u;IOLog("NATIVE_H868_START: stage=pm_init result=failed\n");native_legacy_pm_observed(1,kIOReturnNotReady,0);IOMobileFramebufferLegacy::stop(provider);return false;}
         provider->joinPMtree(this);
-        IOReturn status=registerPowerDriver(this,states,2);native_legacy_pm_observed(1,status,0);
-        if(status==kIOReturnSuccess){status=changePowerStateToPriv(1);native_legacy_pm_observed(2,status,1);}
-        if(status!=kIOReturnSuccess){PMstop();logicalPM=false;IOMobileFramebufferLegacy::stop(provider);return false;}
+        IOReturn status=registerPowerDriver(this,states,2);native_h868_start_diag[8]=(uint32_t)status;native_legacy_pm_observed(1,status,0);
+        IOLog("NATIVE_H868_START: stage=register status=0x%x\n",(unsigned)status);
+        if(status==kIOReturnSuccess){status=changePowerStateToPriv(1);native_h868_start_diag[9]=(uint32_t)status;native_legacy_pm_observed(2,status,1);IOLog("NATIVE_H868_START: stage=change status=0x%x\n",(unsigned)status);}
+        else native_h868_start_diag[9]=0xffffffffu;
+        if(status!=kIOReturnSuccess){native_h868_start_diag[10]=5;native_h868_start_diag[11]|=64u;IOLog("NATIVE_H868_START: stage=rejected pm_status=0x%x\n",(unsigned)status);PMstop();logicalPM=false;IOMobileFramebufferLegacy::stop(provider);return false;}
+        native_h868_start_diag[10]=6;IOLog("NATIVE_H868_START: stage=ready final=success\n");
         return true;
     }
     IOReturn setPowerState(unsigned long ordinal,IOService *device) override {
@@ -1190,7 +1211,11 @@ public:
 #undef LEAF
 };
 OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)
-extern "C" int native_legacy_test_pattern(void) {return gTestDisplay?gTestDisplay->drawTestPattern():0;}
+extern "C" int native_legacy_test_pattern(void) {
+    native_h868_pattern_diag[0]=native_h868_pattern_diag[0]+1;
+    if(!gTestDisplay){native_h868_pattern_diag[1]=native_h868_pattern_diag[1]+1;native_h868_pattern_diag[8]=1;return 0;}
+    return gTestDisplay->drawTestPattern();
+}
 // H315: panic paint entry.  Absent (weak_import) in builds without the display archive, which is
 // why the caller checks the pointer before using it.
 extern "C" void native_legacy_panic_paint(uint32_t color) {if(gPanicDisplay)gPanicDisplay->panicPaint(color);}

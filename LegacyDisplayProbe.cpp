@@ -93,6 +93,11 @@ volatile int native_legacy_unit_scale_status=-1;
 volatile uint32_t native_legacy_unit_scale_calls,native_legacy_chosen_scale,native_legacy_chosen_rotation;
 volatile uint32_t native_legacy_pm_stage,native_legacy_pm_calls,native_legacy_pm_callbacks,native_legacy_pm_ordinal;
 volatile int native_legacy_pm_status=-1;
+/* H868: one bounded record for the one-shot provider start transaction and one
+ * for the shared corner-status draw path. Indices are documented at their use
+ * sites; no allocation or worker is added. */
+volatile uint32_t native_h868_start_diag[16];
+volatile uint32_t native_h868_pattern_diag[16];
 volatile uint32_t native_legacy_swap_validation_calls,native_legacy_swap_validation_result,native_legacy_swap_validation_reason;
 volatile uint64_t native_legacy_swap_request,native_legacy_swap_surface;
 volatile uint32_t native_legacy_transfer_calls;
