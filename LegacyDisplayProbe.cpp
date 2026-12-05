@@ -599,6 +599,16 @@ static bool tracedSelector(uint32_t selector) {
 }
 static IOReturn wrappedExternal(IOUserClient *client,uint32_t selector,IOExternalMethodArguments *args,IOExternalMethodDispatch *dispatch,OSObject *target,void *ref) {
     ClientStat *stat=statFor(client);
+    /* H863: snapshot the audited original dispatch identity before the call.
+     * 21H461's user client resolves its provider at +0xd8; selector 4/5 were
+     * returning success without reaching NativeLegacyDisplay::validateSwap.
+     * Keep this comparison pointer-only: do not dereference target/provider,
+     * which may belong to another service. */
+    const uintptr_t h863_target=(uintptr_t)target;
+    const uintptr_t h863_dispatch=(uintptr_t)dispatch;
+    const uintptr_t h863_ref=(uintptr_t)ref;
+    uintptr_t h863_provider=0;
+    if(client)memcpy(&h863_provider,reinterpret_cast<const unsigned char *>(client)+0xd8,sizeof(h863_provider));
     IOReturn status=stat?reinterpret_cast<ExternalFn>(stat->original_external)(client,selector,args,dispatch,target,ref):kIOReturnNotAttached;
     // H164: the reference port's display client (ios-sweet 0046) answers every
     // selector it does not implement with success and zeroed outputs; a bare
@@ -641,6 +651,19 @@ static IOReturn wrappedExternal(IOUserClient *client,uint32_t selector,IOExterna
         if(selector<kSelectors){++stat->selector_calls[selector];if(status)++stat->selector_fails[selector];stat->selector_status[selector]=(uint32_t)status;}
         native_journal_add(7,(uint32_t)stat->pid,selector,(uint32_t)status,0,0,nullptr);
         uint32_t seen=selector<kSelectors?stat->selector_calls[selector]:0;
+        if((selector==4 || selector==5) && seen<=4) {
+            struct thread *h863_kt=current_thread();
+            const unsigned h863_cpu=(unsigned)cpu_number();
+            const unsigned long long h863_out=(args&&args->scalarOutput&&args->scalarOutputCount)?args->scalarOutput[0]:0;
+            IOLog("NATIVE_H863_DISPATCH: pid=%d tid=%llu cpu=%u selector=%u status=%x client=%p target=%p dispatch=%p ref=%p provider=%p native=%p target_match=%u provider_match=%u out0=%llx val=%u xf=%u fr=%u\n",
+                  stat->pid,h863_kt?(unsigned long long)thread_tid(h863_kt):0ULL,h863_cpu,selector,(unsigned)status,
+                  (void*)client,(void*)h863_target,(void*)h863_dispatch,(void*)h863_ref,(void*)h863_provider,
+                  (void*)(uintptr_t)native_legacy_object,
+                  (h863_target && h863_target==native_legacy_object)?1u:0u,
+                  (h863_provider && h863_provider==native_legacy_object)?1u:0u,
+                  h863_out,(unsigned)native_legacy_swap_validation_calls,(unsigned)native_legacy_transfer_calls,
+                  (unsigned)native_legacy_retired_frames);
+        }
         if(tracedSelector(selector) && seen<=4) {
             uint64_t in0=0,in1=0,in2=0,out0=0,out1=0,out2=0;
             uint32_t inc=args?args->scalarInputCount:0,outc=args?args->scalarOutputCount:0;
