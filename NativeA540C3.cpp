@@ -2403,6 +2403,13 @@ static uint32_t gPanelPreWrite[kRectCount][kPatHeight][kPatWidth];
 static uint32_t gPanelUnwritten[kRectCount][kPatHeight][2];
 
 extern "C" void native_a540_hb_panel_selftest(void) {
+    /* H867: retire the six solid-colour scanout bars permanently. The call
+     * site is removed as well; this guard prevents an accidental direct or
+     * future invocation from repainting diagnostic colours over the panel.
+     * Panel observation and normal Legacy surface presentation remain
+     * independent of this test. */
+    return;
+
     using namespace A5xxBlit;
     if (!gC3 || !gA540Ready || !gC3->panelReady || !gC3->surfaceReady)
         return;

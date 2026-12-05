@@ -848,7 +848,7 @@ __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *obj
     native_legacy_unit_scale_calls=native_legacy_unit_scale_calls+1;native_legacy_unit_scale_status=1;
     unsigned phase=0;
     if(!PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase)))
-        (void)PE_parse_boot_argn("-lp",&phase,sizeof(phase));
+        (void)PE_parse_boot_argn("lp",&phase,sizeof(phase));
     PE_Video video={};
     // H161: name every reason the unit-scale policy can be skipped; the policy used
     // to return silently, so the log could not tell "not published" from "not used".

@@ -655,7 +655,7 @@ public:
         if(!enabled)return true;
         unsigned phase=0;
         if(!PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase)))
-            (void)PE_parse_boot_argn("-lp",&phase,sizeof(phase));
+            (void)PE_parse_boot_argn("lp",&phase,sizeof(phase));
         if(enabled!=1 || phase!=4 || !provider || !bootMapping || !primary) {
             native_legacy_pm_observed(1,kIOReturnNotReady,0);IOMobileFramebufferLegacy::stop(provider);return false;
         }
