@@ -649,9 +649,13 @@ public:
         IOLog("NATIVE_LEGACY: base start ok primary=%u mapping=%p\n",primary,bootMapping);
         startProgress();
         if(primary && bootMapping)announcePoweredByFirmware();
-        unsigned enabled=0;PE_parse_boot_argn("offline-legacy-pm",&enabled,sizeof(enabled));
+        unsigned enabled=0;
+        if(!PE_parse_boot_argn("offline-legacy-pm",&enabled,sizeof(enabled)))
+            (void)PE_parse_boot_argn("-lpm",&enabled,sizeof(enabled));
         if(!enabled)return true;
-        unsigned phase=0;PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase));
+        unsigned phase=0;
+        if(!PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase)))
+            (void)PE_parse_boot_argn("-lp",&phase,sizeof(phase));
         if(enabled!=1 || phase!=4 || !provider || !bootMapping || !primary) {
             native_legacy_pm_observed(1,kIOReturnNotReady,0);IOMobileFramebufferLegacy::stop(provider);return false;
         }
