@@ -98,6 +98,9 @@ volatile int native_legacy_pm_status=-1;
  * sites; no allocation or worker is added. */
 volatile uint32_t native_h868_start_diag[16];
 volatile uint32_t native_h868_pattern_diag[16];
+/* H869: bounded lifecycle record from class construction through the
+ * display->start(nub) call/return. Indices are documented at each update. */
+volatile uint32_t native_h869_probe_diag[32];
 volatile uint32_t native_legacy_swap_validation_calls,native_legacy_swap_validation_result,native_legacy_swap_validation_reason;
 volatile uint64_t native_legacy_swap_request,native_legacy_swap_surface;
 volatile uint32_t native_legacy_transfer_calls;
@@ -119,6 +122,16 @@ volatile uint32_t native_legacy_prepare_calls,native_legacy_prepare_reason,nativ
 volatile uint32_t native_legacy_prepare_failures,native_legacy_prepare_retried,native_legacy_prepare_max_attempts;
 volatile uint64_t native_legacy_prepare_wait_us;
 static uint64_t probeNowUs(void) {uint64_t ns;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;}
+static unsigned native_legacy_phase_from_boot_args(void) {
+    unsigned phase=1;
+    if(!PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase))){
+        native_h869_probe_diag[28]=2;
+        (void)PE_parse_boot_argn("lp",&phase,sizeof(phase));
+    } else {
+        native_h869_probe_diag[28]=1;
+    }
+    return phase;
+}
 bool native_legacy_prepare_scanout(void) {
     native_legacy_prepare_calls=native_legacy_prepare_calls+1;native_legacy_prepare_reason=0;native_legacy_prepare_attempts=0;
     if (!boot_progress_prepare_scanout) return true;
@@ -851,9 +864,7 @@ __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *obj
     unsigned enabled=0;PE_parse_boot_argn("offline-legacy-unit-scale",&enabled,sizeof(enabled));
     if(!enabled)return true;
     native_legacy_unit_scale_calls=native_legacy_unit_scale_calls+1;native_legacy_unit_scale_status=1;
-    unsigned phase=0;
-    if(!PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase)))
-        (void)PE_parse_boot_argn("lp",&phase,sizeof(phase));
+    unsigned phase=native_legacy_phase_from_boot_args();
     PE_Video video={};
     // H161: name every reason the unit-scale policy can be skipped; the policy used
     // to return silently, so the log could not tell "not published" from "not used".
@@ -909,14 +920,16 @@ void native_legacy_display_probe(void) {
     // The registration path and optional original-userclient inspection both
     // reach this boot-thread entry. Run class constructors only once; a second
     // postModLoad would attempt to register the same metaclasses again.
-    if(native_legacy_stage)return;
+    native_h869_probe_diag[0]=native_h869_probe_diag[0]+1;
+    if(native_legacy_stage){native_h869_probe_diag[1]=native_h869_probe_diag[1]+1;return;}
     IOLog("NATIVE_LEGACY: probe enter\n");
     native_legacy_stage=1;
     // The original family must be loaded before this subclass registers its
     // metaclass and publishes the provider. DinnerABC's working CPU path does
     // the same prerequisite explicitly.
     kern_return_t familyStatus=OSKextLoadKextWithIdentifier("com.apple.iokit.IOMobileGraphicsFamily");
-    if(familyStatus){native_legacy_meta_status=familyStatus;IOLog("NATIVE_LEGACY: family load status=%d\n",familyStatus);native_legacy_display_checkpoint();return;}
+    native_h869_probe_diag[2]=(uint32_t)familyStatus;
+    if(familyStatus){native_legacy_meta_status=familyStatus;native_h869_probe_diag[24]=1;IOLog("NATIVE_LEGACY: family load status=%d\n",familyStatus);native_legacy_display_checkpoint();return;}
     // H168: only when asked. IOGPUFamily must be loaded first; its metaclasses
     // are the parent of the accelerator class this kmod also registers.
     unsigned accelerator=0;PE_parse_boot_argn("offline-accelerator",&accelerator,sizeof(accelerator));
@@ -929,42 +942,50 @@ void native_legacy_display_probe(void) {
      * so the S3320 bring-up no longer depends on this display probe's staging or
      * its early returns (STATUS 617/626). */
     void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    native_h869_probe_diag[3]=handle?1:0;
     IOLog("NATIVE_LEGACY: preModLoad handle=%p\n",handle);
-    if(!handle){native_legacy_display_checkpoint();return;}
+    if(!handle){native_h869_probe_diag[24]=2;native_legacy_display_checkpoint();return;}
     native_legacy_display_static_init();native_gop_presenter_static_init();
     if(accelerator==1 && iogpuStatus==0)native_a540_accelerator_static_init();
     native_legacy_meta_status=OSMetaClass::postModLoad(handle);
+    native_h869_probe_diag[4]=(uint32_t)native_legacy_meta_status;
     IOLog("NATIVE_LEGACY: postModLoad status=%d\n",native_legacy_meta_status);
-    if(native_legacy_meta_status){native_legacy_display_checkpoint();return;}
+    if(native_legacy_meta_status){native_h869_probe_diag[24]=3;native_legacy_display_checkpoint();return;}
     if(accelerator==1 && iogpuStatus==0) {
         int accel=native_a540_accelerator_probe();
         IOLog("NATIVE_LEGACY: accelerator publish=%d\n",accel);
     }
     PE_Video video={};native_legacy_stage=2;
     IOLog("NATIVE_LEGACY: before PE_current_console\n");
-    if(PE_current_console(&video) || !video.v_baseAddr || !video.v_width || !video.v_height || video.v_depth!=32
-        || video.v_rotate || video.v_width>16384 || video.v_height>16384 || video.v_rowBytes<video.v_width*4
-        || video.v_rowBytes>UINT64_MAX/video.v_height){native_legacy_display_checkpoint();return;}
+    int consoleStatus=PE_current_console(&video);native_h869_probe_diag[5]=(uint32_t)consoleStatus;
+    bool videoValid=!consoleStatus && video.v_baseAddr && video.v_width && video.v_height && video.v_depth==32
+        && !video.v_rotate && video.v_width<=16384 && video.v_height<=16384
+        && video.v_rowBytes>=video.v_width*4 && video.v_rowBytes<=UINT64_MAX/video.v_height;
+    native_h869_probe_diag[6]=videoValid?1:0;
+    if(!videoValid){native_h869_probe_diag[24]=4;native_legacy_display_checkpoint();return;}
     IOLog("NATIVE_LEGACY: video base=%llx %lux%lu depth=%lu display=%lu\n",(unsigned long long)video.v_baseAddr,(unsigned long)video.v_width,(unsigned long)video.v_height,(unsigned long)video.v_depth,(unsigned long)video.v_display);
     IOService *display=native_legacy_display_allocate();native_legacy_object=(uintptr_t)display;
+    native_h869_probe_diag[8]=display?1:0;
     IOLog("NATIVE_LEGACY: alloc=%p\n",display);
-    if(!display){native_legacy_display_checkpoint();return;}
+    if(!display){native_h869_probe_diag[24]=5;native_legacy_display_checkpoint();return;}
     native_legacy_object_size=display->getMetaClass()->getClassSize();
     native_legacy_parent_match=(display->metaCast("IOMobileFramebufferLegacy") && display->metaCast("IOMobileFramebuffer") && display->metaCast("IOService"));
     native_legacy_stage=3;native_legacy_init_result=display->init();
+    native_h869_probe_diag[9]=native_legacy_init_result?1:0;
     IOLog("NATIVE_LEGACY: init=%d size=%u parent=%u\n",native_legacy_init_result,native_legacy_object_size,native_legacy_parent_match);
     if(native_legacy_init_result)display->setProperty("NativeSandboxGrantProcess","backboardd");
     if(native_legacy_init_result){
         publishRegistryWord64(display,"IOFBDependentID",1);
         publishRegistryWord32(display,"IOFBDependentIndex",0);
     }
-    unsigned phase=1;PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase));
+    unsigned phase=native_legacy_phase_from_boot_args();native_h869_probe_diag[7]=phase;
     if(native_legacy_init_result && (phase==2 || phase==3 || phase==4)) {
         // IOSurface matches the real IOBSD resource, published by bsd_autoconf.
         // Retain this actual object until that normal lifecycle boundary.
         native_boot_flags |= 0x10000000U;
-        pendingLegacyDisplay=display;return;
+        pendingLegacyDisplay=display;native_h869_probe_diag[10]=1;native_h869_probe_diag[25]|=2;return;
     }
+    native_h869_probe_diag[24]=6;
     native_legacy_stage=7;display->release();native_legacy_released=1;native_legacy_stage=8;
     native_legacy_display_checkpoint();
 }
@@ -983,6 +1004,7 @@ extern void sheng_backlight_probe(void);
 extern "C" void sheng_dpu_probe(void);
 void native_legacy_display_late_probe(void) {
     native_boot_flags |= 0x1000000U;
+    native_h869_probe_diag[11]=native_h869_probe_diag[11]+1;
     IOLog("NATIVE_LEGACY: late probe enter\n");
     native_keystore_probe();
     sheng_cpufreq_probe();
@@ -996,7 +1018,7 @@ void native_legacy_display_late_probe(void) {
     sheng_backlight_probe();
     sheng_dpu_probe();
     native_hid_input_probe();
-    IOService *display=pendingLegacyDisplay;if(!display)return;pendingLegacyDisplay=nullptr;
+    IOService *display=pendingLegacyDisplay;if(!display){native_h869_probe_diag[12]=native_h869_probe_diag[12]+1;native_h869_probe_diag[24]=7;return;}pendingLegacyDisplay=nullptr;
     native_boot_flags |= 0x20000000U;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
     if(!native_legacy_surface_status)native_boot_flags|=0x10000U;
@@ -1013,15 +1035,17 @@ void native_legacy_display_late_probe(void) {
     if(!native_legacy_surface_found)native_boot_flags|=0x800000U;
     IOLog("NATIVE_LEGACY: IOSurface status=%d found=%u\n",native_legacy_surface_status,native_legacy_surface_found);OSSafeReleaseNULL(surface);OSSafeReleaseNULL(matching);
     PE_Video video={};
-    bool consoleOk=!PE_current_console(&video);
+    int consoleStatus=PE_current_console(&video);native_h869_probe_diag[13]=(uint32_t)consoleStatus;
+    bool consoleOk=!consoleStatus;
     if(consoleOk)native_boot_flags|=0x400000U;
     // H146: IOSurface is a swap-time dependency, not a discovery one.  Publish
     // the display even when the surface root is late, so backboardd can see it
     // (ios-sweet publishes AppleCLCD independently of IOSurface readiness).
-    if(consoleOk
-        && video.v_baseAddr && video.v_width && video.v_height && video.v_depth==32
+    bool videoValid=consoleOk && video.v_baseAddr && video.v_width && video.v_height && video.v_depth==32
         && !video.v_rotate && video.v_width<=16384 && video.v_height<=16384
-        && video.v_rowBytes>=video.v_width*4 && video.v_rowBytes<=UINT64_MAX/video.v_height) {
+        && video.v_rowBytes>=video.v_width*4 && video.v_rowBytes<=UINT64_MAX/video.v_height;
+    native_h869_probe_diag[14]=videoValid?1:0;native_h869_probe_diag[26]=native_legacy_surface_found?1:0;
+    if(videoValid) {
         native_boot_flags|=0x80000000U;
         native_legacy_video_base=video.v_baseAddr;native_legacy_video_bytes=video.v_rowBytes*video.v_height;
         // A real firmware framebuffer resource, with addresses and extent
@@ -1033,7 +1057,9 @@ void native_legacy_display_late_probe(void) {
         IOService *parent=IOService::getResourceService();
         IODeviceMemory *memory=IODeviceMemory::withRange(video.v_baseAddr,video.v_rowBytes*video.v_height);
         OSArray *ranges=OSArray::withCapacity(1);
-        if(nub && memory && ranges && parent && nub->init()) {
+        bool nubInitialized=nub && memory && ranges && parent && nub->init();
+        native_h869_probe_diag[16]=nubInitialized?1:0;
+        if(nubInitialized) {
             ranges->setObject(memory);nub->setDeviceMemory(ranges);nub->setName("NativeGOPFramebuffer");
             // The IOMobileFramebuffer/CADisplay provider path expects the same
             // dependent-display identity words an Apple display node carries.
@@ -1056,9 +1082,10 @@ void native_legacy_display_late_probe(void) {
             publishRegistryWord32(nub,"dot-pitch",pitchArg);
             IOLog("NATIVE_LEGACY: dot-pitch=%u\n",pitchArg);
             nubAttached=nub->attach(parent);if(nubAttached)nubStarted=nub->start(parent);
+            native_h869_probe_diag[17]=nubAttached?1:0;native_h869_probe_diag[18]=nubStarted?1:0;
             IOLog("NATIVE_LEGACY: nub attach=%d start=%d\n",nubAttached,nubStarted);
             if(nubStarted) {
-                unsigned phase=0;PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase));
+                unsigned phase=native_legacy_phase_from_boot_args();native_h869_probe_diag[15]=phase;
                 if(phase==4) {
                     // This is the actually implemented GOP display subsystem,
                     // attached to its real IOPlatformDevice memory resource.
@@ -1069,6 +1096,7 @@ void native_legacy_display_late_probe(void) {
                         nub->setName("gop-display",gIODTPlane);dtAttached=nub->attachToParent(displayTreeParent,gIODTPlane);
                     }
                     OSSafeReleaseNULL(data);native_legacy_dt_attached=dtAttached;
+                    native_h869_probe_diag[19]=dtAttached?1:0;if(dtAttached)native_h869_probe_diag[25]|=4;
                 }
                 if(phase==3) {
                     IOService *presenter=native_gop_presenter_create();bool presenterAttached=false;
@@ -1079,11 +1107,14 @@ void native_legacy_display_late_probe(void) {
                     } else {if(presenterAttached)presenter->detach(nub);OSSafeReleaseNULL(presenter);}
                 } else {
                     SInt32 score=0;native_legacy_probe_match=(phase!=4 || dtAttached) && display->probe(nub,&score)==display;
+                    native_h869_probe_diag[20]=native_legacy_probe_match?1:0;if(native_legacy_probe_match)native_h869_probe_diag[25]|=8;
                     if(native_legacy_probe_match)attached=display->attach(nub);
-                    if(attached){display->setProperty("IOClass","IOMobileFramebufferLegacy");native_legacy_stage=5;started=display->start(nub);native_legacy_start_result=started;}
+                    native_h869_probe_diag[21]=attached?1:0;if(attached)native_h869_probe_diag[25]|=16;
+                    if(attached){display->setProperty("IOClass","IOMobileFramebufferLegacy");native_legacy_stage=5;native_h869_probe_diag[22]=native_h869_probe_diag[22]+1;started=display->start(nub);native_h869_probe_diag[23]=started?1:0;native_legacy_start_result=started;}
                     IOLog("NATIVE_LEGACY: phase=%u dt=%d probe=%u attach=%d start=%d reg=%u\n",phase,dtAttached,native_legacy_probe_match,attached,started,native_legacy_registration_calls);
                     if(started && phase==4) {
                         activeLegacyDisplay=display;activeGOPNub=nub;native_legacy_stage=10;
+                        native_h869_probe_diag[24]=8;native_h869_probe_diag[25]|=32;
                         {
                             unsigned gpu=0;PE_parse_boot_argn("sheng-fb-gpu",&gpu,sizeof gpu);
                             if(gpu==1) {
@@ -1105,13 +1136,16 @@ void native_legacy_display_late_probe(void) {
             }
         }
         native_legacy_stage=6;finishUnitScalePolicy(false);
+        native_h869_probe_diag[24]=9;
         if(started)display->stop(nub);if(attached)display->detach(nub);
         if(dtAttached)nub->detachFromParent(displayTreeParent,gIODTPlane);
         if(nubStarted)nub->stop(parent);if(nubAttached)nub->detach(parent);
         OSSafeReleaseNULL(ranges);OSSafeReleaseNULL(memory);OSSafeReleaseNULL(nub);
         OSSafeReleaseNULL(displayTreeParent);
     }
+    if(native_h869_probe_diag[24]==0)native_h869_probe_diag[24]=10;
     native_legacy_stage=7;display->release();native_legacy_released=1;native_legacy_stage=8;
+    native_h869_probe_diag[27]=1;
     native_legacy_display_checkpoint();
 }
 }
