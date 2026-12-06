@@ -379,14 +379,14 @@ void native_legacy_frame_observed(unsigned kind,uint64_t count,uint64_t minx,uin
     }
     native_legacy_frame_count=n+1;
 }
-volatile uint32_t native_legacy_frame_colors[8][4];
+volatile uint32_t native_legacy_frame_color_values[8][4];
 volatile uint64_t native_legacy_frame_color_counts[8][4],native_legacy_frame_color_other[8];
 // Called right after the matching native_legacy_frame_observed(); fills slot count-1 (or the blank slot).
 void native_legacy_frame_colors_observed(const uint32_t *colors,const uint64_t *counts,uint64_t other) {
     uint32_t n=native_legacy_frame_count;
     if(!n || n>8)return;   // dominant colours are kept for the first eight frames only
     n-=1;
-    for(unsigned i=0;i<4;++i){native_legacy_frame_colors[n][i]=colors[i];native_legacy_frame_color_counts[n][i]=counts[i];}
+    for(unsigned i=0;i<4;++i){native_legacy_frame_color_values[n][i]=colors[i];native_legacy_frame_color_counts[n][i]=counts[i];}
     native_legacy_frame_color_other[n]=other;
 }
 
@@ -414,6 +414,7 @@ alignas(4096) static uint8_t gH871Snapshot[H871_SNAPSHOT_BLOCKS * 4096U];
 static volatile uint32_t gH871SnapshotState; /* 0 idle, 1 pending, 2 exported, 3 failed */
 extern "C" uint64_t native_ufs_boot_token(void) __attribute__((weak_import));
 extern "C" int native_ufs_frame_snapshot_write(const void *,uint32_t,uint64_t *,uint32_t *) __attribute__((weak_import));
+extern "C" unsigned native_legacy_swap_seq(void);
 static uint32_t h871Crc32(const uint8_t *data,uint32_t length) {
     uint32_t crc=0xffffffffU;
     for(uint32_t i=0;i<length;++i){crc^=data[i];for(unsigned bit=0;bit<8;++bit)crc=(crc>>1)^(0xedb88320U&(0U-(crc&1U)));}
