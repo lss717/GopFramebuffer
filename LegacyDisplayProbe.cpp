@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Bounded offline original lifecycle instrument; no desktop claim.
+#include "NativeLegacyRequest.h"
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -387,6 +388,93 @@ void native_legacy_frame_colors_observed(const uint32_t *colors,const uint64_t *
     n-=1;
     for(unsigned i=0;i<4;++i){native_legacy_frame_colors[n][i]=colors[i];native_legacy_frame_color_counts[n][i]=counts[i];}
     native_legacy_frame_color_other[n]=other;
+}
+
+// H871: capture the first full client surface into a bounded sparse image. The
+// swap path only reads the still-live source mapping and publishes an immutable
+// buffer; the existing UFS exporter worker writes it later, outside the display
+// path. Black pixels are omitted and reconstructed as opaque black on Windows.
+#define H871_FRAME_MAGIC "H871FRM1"
+#define H871_HEADER_BYTES 128U
+#define H871_MAX_PIXELS 32768U
+#define H871_RECORD_BYTES 8U
+#define H871_SNAPSHOT_BLOCKS 65U
+#define H871_SNAPSHOT_BYTES (H871_HEADER_BYTES + H871_MAX_PIXELS * H871_RECORD_BYTES)
+static_assert(H871_SNAPSHOT_BYTES <= H871_SNAPSHOT_BLOCKS * 4096U,"H871 snapshot exceeds fixed buffer");
+struct H871FrameHeader {
+    char magic[8]; uint32_t version, header_bytes;
+    uint64_t boot_token, time_us, swap_seq, request, surface;
+    uint32_t surface_id, width, height, source_format, source_stride;
+    uint32_t nonblack_count, stored_count, record_bytes, flags, payload_crc32;
+    uint32_t payload_bytes;
+    uint8_t reserved[28];
+} __attribute__((packed));
+static_assert(sizeof(H871FrameHeader) == H871_HEADER_BYTES,"H871 header layout");
+alignas(4096) static uint8_t gH871Snapshot[H871_SNAPSHOT_BLOCKS * 4096U];
+static volatile uint32_t gH871SnapshotState; /* 0 idle, 1 pending, 2 exported, 3 failed */
+extern "C" uint64_t native_ufs_boot_token(void) __attribute__((weak_import));
+extern "C" int native_ufs_frame_snapshot_write(const void *,uint32_t,uint64_t *,uint32_t *) __attribute__((weak_import));
+static uint32_t h871Crc32(const uint8_t *data,uint32_t length) {
+    uint32_t crc=0xffffffffU;
+    for(uint32_t i=0;i<length;++i){crc^=data[i];for(unsigned bit=0;bit<8;++bit)crc=(crc>>1)^(0xedb88320U&(0U-(crc&1U)));}
+    return ~crc;
+}
+static inline void h871Put16(uint8_t *p,uint16_t value){p[0]=(uint8_t)value;p[1]=(uint8_t)(value>>8);}
+extern "C" void native_legacy_frame_snapshot_capture(const void *source,uint64_t sourceBytes,
+    uint64_t sourceStride,uint32_t width,uint32_t height,uint32_t sourceFormat,
+    uint64_t nonblackCount,uint64_t requestToken,uint64_t surfaceToken,uint32_t surfaceId) {
+    uint32_t expected=0;
+    if(!source || !width || !height || width>16384 || height>16384 ||
+       !native_legacy_surface_bounds(width,height,sourceStride,sourceBytes,sourceBytes) ||
+       !__atomic_compare_exchange_n(&gH871SnapshotState,&expected,1,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) return;
+    memset(gH871Snapshot,0,sizeof gH871Snapshot);
+    uint8_t *records=gH871Snapshot+H871_HEADER_BYTES;
+    uint32_t stored=0;bool overflow=nonblackCount>H871_MAX_PIXELS;
+    if(!overflow) {
+        uintptr_t base=(uintptr_t)source;
+        for(uint32_t y=0;y<height;++y) {
+            const uint8_t *row=(const uint8_t *)(base+(uint64_t)y*sourceStride);
+            for(uint32_t x=0;x<width;++x) {
+                const uint8_t *pixel=row+(uint64_t)x*4;
+                if(!(pixel[0]|pixel[1]|pixel[2]))continue;
+                if(stored>=H871_MAX_PIXELS){overflow=true;break;}
+                uint8_t *dst=records+stored*H871_RECORD_BYTES;
+                h871Put16(dst,(uint16_t)x);h871Put16(dst+2,(uint16_t)y);
+                memcpy(dst+4,pixel,4);++stored;
+            }
+            if(overflow)break;
+        }
+        overflow=overflow || stored!=nonblackCount;
+    }
+    if(overflow)stored=0;
+    uint64_t now;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(now));
+    H871FrameHeader h{};memcpy(h.magic,H871_FRAME_MAGIC,8);h.version=1;h.header_bytes=H871_HEADER_BYTES;
+    h.boot_token=(&native_ufs_boot_token && native_ufs_boot_token)?native_ufs_boot_token():0;
+    h.time_us=now/24U;h.swap_seq=native_legacy_swap_seq();h.request=requestToken;h.surface=surfaceToken;
+    h.surface_id=surfaceId;h.width=width;h.height=height;h.source_format=sourceFormat;
+    h.source_stride=(uint32_t)sourceStride;h.nonblack_count=(uint32_t)nonblackCount;
+    h.stored_count=stored;h.record_bytes=H871_RECORD_BYTES;h.flags=overflow?1U:0U;
+    h.payload_bytes=stored*H871_RECORD_BYTES;h.payload_crc32=h871Crc32(records,h.payload_bytes);
+    memcpy(gH871Snapshot,&h,sizeof h);
+    __atomic_store_n(&gH871SnapshotState,1U,__ATOMIC_RELEASE);
+}
+extern "C" int native_legacy_frame_snapshot_pending(void) {
+    return __atomic_load_n(&gH871SnapshotState,__ATOMIC_ACQUIRE)==1;
+}
+extern "C" int native_legacy_frame_snapshot_export(void) {
+    uint32_t expected=1;
+    if(!__atomic_compare_exchange_n(&gH871SnapshotState,&expected,2,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))return 0;
+    H871FrameHeader h{};memcpy(&h,gH871Snapshot,sizeof h);
+    uint64_t lba=0;uint32_t blocks=0;bool ok=false;
+    if(!(h.flags&1U) && &native_ufs_frame_snapshot_write && h.magic[0]=='H') {
+        ok=native_ufs_frame_snapshot_write(gH871Snapshot,H871_SNAPSHOT_BLOCKS*4096U,&lba,&blocks)!=0;
+    }
+    __atomic_store_n(&gH871SnapshotState,ok?2U:3U,__ATOMIC_RELEASE);
+    IOLog("NATIVE_FRAME_SNAPSHOT: status=%s seq=%llu token=%llx records=%u crc=%08x lba=0x%llx blocks=%u format=%08x stride=%u size=%ux%u request=0x%llx surface=0x%llx surface_id=%u flags=%u\n",
+        ok?"ok":"failed",(unsigned long long)h.swap_seq,(unsigned long long)h.boot_token,h.stored_count,h.payload_crc32,
+        (unsigned long long)lba,blocks,h.source_format,(unsigned)h.source_stride,(unsigned)h.width,(unsigned)h.height,
+        (unsigned long long)h.request,(unsigned long long)h.surface,(unsigned)h.surface_id,(unsigned)h.flags);
+    return ok?1:0;
 }
 // The life of every accepted swap, from the kernel's side: validated (the client submitted it), offered to the GPU copy (or started on the CPU),
 // and retired. Times are microseconds since boot; the last 64 are kept.
