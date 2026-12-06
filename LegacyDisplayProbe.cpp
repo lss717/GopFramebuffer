@@ -390,92 +390,158 @@ void native_legacy_frame_colors_observed(const uint32_t *colors,const uint64_t *
     native_legacy_frame_color_other[n]=other;
 }
 
-// H871: capture the first full client surface into a bounded sparse image. The
-// swap path only reads the still-live source mapping and publishes an immutable
-// buffer; the existing UFS exporter worker writes it later, outside the display
-// path. Black pixels are omitted and reconstructed as opaque black on Windows.
-#define H871_FRAME_MAGIC "H871FRM1"
-#define H871_HEADER_BYTES 128U
-#define H871_MAX_PIXELS 32768U
-#define H871_RECORD_BYTES 8U
-#define H871_SNAPSHOT_BLOCKS 65U
-#define H871_SNAPSHOT_BYTES (H871_HEADER_BYTES + H871_MAX_PIXELS * H871_RECORD_BYTES)
-static_assert(H871_SNAPSHOT_BYTES <= H871_SNAPSHOT_BLOCKS * 4096U,"H871 snapshot exceeds fixed buffer");
-struct H871FrameHeader {
-    char magic[8]; uint32_t version, header_bytes;
+// H872: capture the first accepted frame's source and post-copy GOP scanout as
+// paired sparse records. The swap path performs bounded memory reads only. A
+// worker later emits the records through the kernel message buffer/USB path;
+// image bytes never enter the UFS log writer or any other storage path.
+#define H872_MAX_RECORDS 32768U
+#define H872_RECORD_BYTES 12U
+#define H872_EXPORT_RECORDS_PER_STEP 1024U
+#define H872_USB_RING_BYTES 65536U
+struct H872FrameHeader {
+    uint32_t version, flags, records, max_records, omitted;
     uint64_t boot_token, time_us, swap_seq, request, surface;
-    uint32_t surface_id, width, height, source_format, source_stride;
-    uint32_t nonblack_count, stored_count, record_bytes, flags, payload_crc32;
-    uint32_t payload_bytes;
-    uint8_t reserved[28];
-} __attribute__((packed));
-static_assert(sizeof(H871FrameHeader) == H871_HEADER_BYTES,"H871 header layout");
-alignas(4096) static uint8_t gH871Snapshot[H871_SNAPSHOT_BLOCKS * 4096U];
-static volatile uint32_t gH871SnapshotState; /* 0 idle, 1 pending, 2 exported, 3 failed */
+    uint32_t surface_id, width, height, source_format, source_stride, target_stride;
+    uint32_t source_nonblack, target_nonblack;
+    uint32_t source_bbox[4], target_bbox[4];
+    uint32_t source_crc32, target_crc32, record_crc32;
+};
+alignas(16) static uint8_t gH872Records[H872_MAX_RECORDS * H872_RECORD_BYTES];
+static uint8_t gH872UsbRing[H872_USB_RING_BYTES];
+static volatile uint32_t gH872UsbWrite,gH872UsbRead;
+static H872FrameHeader gH872Header;
+static volatile uint32_t gH872State; /* 0 idle, 1 capturing, 2 ready, 3 exporting, 4 done, 5 failed */
+static uint32_t gH872ExportIndex;static volatile uint32_t gH872HeaderQueued,gH872EndQueued;
 extern "C" uint64_t native_ufs_boot_token(void) __attribute__((weak_import));
-extern "C" int native_ufs_frame_snapshot_write(const void *,uint32_t,uint64_t *,uint32_t *) __attribute__((weak_import));
 extern "C" uint64_t native_legacy_probe_now_us(void);
 extern "C" unsigned native_legacy_swap_seq(void);
-static uint32_t h871Crc32(const uint8_t *data,uint32_t length) {
+static uint32_t h872Crc32(const uint8_t *data,uint32_t length) {
     uint32_t crc=0xffffffffU;
     for(uint32_t i=0;i<length;++i){crc^=data[i];for(unsigned bit=0;bit<8;++bit)crc=(crc>>1)^(0xedb88320U&(0U-(crc&1U)));}
     return ~crc;
 }
-static inline void h871Put16(uint8_t *p,uint16_t value){p[0]=(uint8_t)value;p[1]=(uint8_t)(value>>8);}
-extern "C" void native_legacy_frame_snapshot_capture(const void *source,uint64_t sourceBytes,
-    uint64_t sourceStride,uint32_t width,uint32_t height,uint32_t sourceFormat,
-    uint64_t nonblackCount,uint64_t requestToken,uint64_t surfaceToken,uint32_t surfaceId) {
+static inline void h872Put16(uint8_t *p,uint16_t value){p[0]=(uint8_t)value;p[1]=(uint8_t)(value>>8);}
+static inline void h872Put32(uint8_t *p,uint32_t value){p[0]=(uint8_t)value;p[1]=(uint8_t)(value>>8);p[2]=(uint8_t)(value>>16);p[3]=(uint8_t)(value>>24);}
+extern "C" void native_legacy_frame_pair_capture(const volatile void *source,uint64_t sourceBytes,
+    uint64_t sourceStride,const volatile void *target,uint64_t targetBytes,uint64_t targetStride,
+    uint32_t width,uint32_t height,uint32_t sourceFormat,uint64_t requestToken,
+    uint64_t surfaceToken,uint32_t surfaceId) {
     uint32_t expected=0;
-    if(!source || !width || !height || width>16384 || height>16384 ||
+    if(!__atomic_compare_exchange_n(&gH872State,&expected,1U,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))return;
+    if(!source || !target || !width || !height || width>16384 || height>16384 ||
        !native_legacy_surface_bounds(width,height,sourceStride,sourceBytes,sourceBytes) ||
-       !__atomic_compare_exchange_n(&gH871SnapshotState,&expected,1,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) return;
-    memset(gH871Snapshot,0,sizeof gH871Snapshot);
-    uint8_t *records=gH871Snapshot+H871_HEADER_BYTES;
-    uint32_t stored=0;bool overflow=nonblackCount>H871_MAX_PIXELS;
-    if(!overflow) {
-        uintptr_t base=(uintptr_t)source;
-        for(uint32_t y=0;y<height;++y) {
-            const uint8_t *row=(const uint8_t *)(base+(uint64_t)y*sourceStride);
-            for(uint32_t x=0;x<width;++x) {
-                const uint8_t *pixel=row+(uint64_t)x*4;
-                if(!(pixel[0]|pixel[1]|pixel[2]))continue;
-                if(stored>=H871_MAX_PIXELS){overflow=true;break;}
-                uint8_t *dst=records+stored*H871_RECORD_BYTES;
-                h871Put16(dst,(uint16_t)x);h871Put16(dst+2,(uint16_t)y);
-                memcpy(dst+4,pixel,4);++stored;
-            }
-            if(overflow)break;
-        }
-        overflow=overflow || stored!=nonblackCount;
+       !native_legacy_surface_bounds(width,height,targetStride,targetBytes,targetBytes)) {
+        __atomic_store_n(&gH872State,5U,__ATOMIC_RELEASE);return;
     }
-    if(overflow)stored=0;
-    H871FrameHeader h{};memcpy(h.magic,H871_FRAME_MAGIC,8);h.version=1;h.header_bytes=H871_HEADER_BYTES;
+    const volatile uint8_t *src=static_cast<const volatile uint8_t *>(source);
+    const volatile uint8_t *dst=static_cast<const volatile uint8_t *>(target);
+    uint32_t stored=0,omitted=0,sourceCount=0,targetCount=0;
+    uint32_t sminx=width,sminy=height,smaxx=0,smaxy=0,dminx=width,dminy=height,dmaxx=0,dmaxy=0;
+    for(uint32_t y=0;y<height;++y) {
+        const volatile uint8_t *sr=src+(uint64_t)y*sourceStride;
+        const volatile uint8_t *dr=dst+(uint64_t)y*targetStride;
+        for(uint32_t x=0;x<width;++x) {
+            const uint64_t off=(uint64_t)x*4U;
+            const uint32_t s=(uint32_t)sr[off]|((uint32_t)sr[off+1]<<8)|((uint32_t)sr[off+2]<<16)|((uint32_t)sr[off+3]<<24);
+            const uint32_t d=(uint32_t)dr[off]|((uint32_t)dr[off+1]<<8)|((uint32_t)dr[off+2]<<16)|((uint32_t)dr[off+3]<<24);
+            const bool sn=(s&0x00ffffffU)!=0,dnn=(d&0x00ffffffU)!=0;
+            if(sn){++sourceCount;if(x<sminx)sminx=x;if(y<sminy)sminy=y;if(x>smaxx)smaxx=x;if(y>smaxy)smaxy=y;}
+            if(dnn){++targetCount;if(x<dminx)dminx=x;if(y<dminy)dminy=y;if(x>dmaxx)dmaxx=x;if(y>dmaxy)dmaxy=y;}
+            if(!sn && !dnn)continue;
+            if(stored<H872_MAX_RECORDS) {
+                uint8_t *r=gH872Records+(uint64_t)stored*H872_RECORD_BYTES;
+                h872Put16(r,(uint16_t)x);h872Put16(r+2,(uint16_t)y);h872Put32(r+4,s);h872Put32(r+8,d);++stored;
+            } else ++omitted;
+        }
+    }
+    H872FrameHeader h{};
+    h.version=1;h.flags=omitted?1U:0U;h.records=stored;h.max_records=H872_MAX_RECORDS;h.omitted=omitted;
     h.boot_token=(&native_ufs_boot_token && native_ufs_boot_token)?native_ufs_boot_token():0;
     h.time_us=native_legacy_probe_now_us();h.swap_seq=native_legacy_swap_seq();h.request=requestToken;h.surface=surfaceToken;
     h.surface_id=surfaceId;h.width=width;h.height=height;h.source_format=sourceFormat;
-    h.source_stride=(uint32_t)sourceStride;h.nonblack_count=(uint32_t)nonblackCount;
-    h.stored_count=stored;h.record_bytes=H871_RECORD_BYTES;h.flags=overflow?1U:0U;
-    h.payload_bytes=stored*H871_RECORD_BYTES;h.payload_crc32=h871Crc32(records,h.payload_bytes);
-    memcpy(gH871Snapshot,&h,sizeof h);
-    __atomic_store_n(&gH871SnapshotState,1U,__ATOMIC_RELEASE);
-}
-extern "C" int native_legacy_frame_snapshot_pending(void) {
-    return __atomic_load_n(&gH871SnapshotState,__ATOMIC_ACQUIRE)==1;
-}
-extern "C" int native_legacy_frame_snapshot_export(void) {
-    uint32_t expected=1;
-    if(!__atomic_compare_exchange_n(&gH871SnapshotState,&expected,2,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))return 0;
-    H871FrameHeader h{};memcpy(&h,gH871Snapshot,sizeof h);
-    uint64_t lba=0;uint32_t blocks=0;bool ok=false;
-    if(!(h.flags&1U) && &native_ufs_frame_snapshot_write && h.magic[0]=='H') {
-        ok=native_ufs_frame_snapshot_write(gH871Snapshot,H871_SNAPSHOT_BLOCKS*4096U,&lba,&blocks)!=0;
+    h.source_stride=(uint32_t)sourceStride;h.target_stride=(uint32_t)targetStride;
+    h.source_nonblack=sourceCount;h.target_nonblack=targetCount;
+    h.source_bbox[0]=sminx;h.source_bbox[1]=sminy;h.source_bbox[2]=smaxx;h.source_bbox[3]=smaxy;
+    h.target_bbox[0]=dminx;h.target_bbox[1]=dminy;h.target_bbox[2]=dmaxx;h.target_bbox[3]=dmaxy;
+    uint32_t scr=0xffffffffU,tcr=0xffffffffU;
+    for(uint32_t i=0,at=0;i<stored;++i,at+=H872_RECORD_BYTES) {
+        for(uint32_t k=0;k<8;++k){scr^=gH872Records[at+k];for(unsigned bit=0;bit<8;++bit)scr=(scr>>1)^(0xedb88320U&(0U-(scr&1U)));}
+        for(uint32_t k=0;k<4;++k){tcr^=gH872Records[at+k];for(unsigned bit=0;bit<8;++bit)tcr=(tcr>>1)^(0xedb88320U&(0U-(tcr&1U)));}
+        for(uint32_t k=8;k<12;++k){tcr^=gH872Records[at+k];for(unsigned bit=0;bit<8;++bit)tcr=(tcr>>1)^(0xedb88320U&(0U-(tcr&1U)));}
     }
-    __atomic_store_n(&gH871SnapshotState,ok?2U:3U,__ATOMIC_RELEASE);
-    IOLog("NATIVE_FRAME_SNAPSHOT: status=%s seq=%llu token=%llx records=%u crc=%08x lba=0x%llx blocks=%u format=%08x stride=%u size=%ux%u request=0x%llx surface=0x%llx surface_id=%u flags=%u\n",
-        ok?"ok":"failed",(unsigned long long)h.swap_seq,(unsigned long long)h.boot_token,h.stored_count,h.payload_crc32,
-        (unsigned long long)lba,blocks,h.source_format,(unsigned)h.source_stride,(unsigned)h.width,(unsigned)h.height,
-        (unsigned long long)h.request,(unsigned long long)h.surface,(unsigned)h.surface_id,(unsigned)h.flags);
-    return ok?1:0;
+    h.source_crc32=~scr;h.target_crc32=~tcr;h.record_crc32=h872Crc32(gH872Records,stored*H872_RECORD_BYTES);
+    gH872ExportIndex=0;gH872Header=h;
+    __atomic_store_n(&gH872State,2U,__ATOMIC_RELEASE);
+}
+extern "C" int native_legacy_frame_pair_pending(void) {
+    const uint32_t state=__atomic_load_n(&gH872State,__ATOMIC_ACQUIRE);
+    return state==2U || state==3U;
+}
+static bool h872RingPush(const char *line,uint32_t length) {
+    if(!line || !length || length>65535U)return false;
+    const uint32_t write=__atomic_load_n(&gH872UsbWrite,__ATOMIC_RELAXED);
+    const uint32_t read=__atomic_load_n(&gH872UsbRead,__ATOMIC_ACQUIRE);
+    const uint32_t need=2U+length;
+    if(H872_USB_RING_BYTES-(write-read)<need)return false;
+    const uint8_t size[2]={(uint8_t)length,(uint8_t)(length>>8)};
+    for(uint32_t i=0;i<2U;++i)gH872UsbRing[(write+i)%H872_USB_RING_BYTES]=size[i];
+    for(uint32_t i=0;i<length;++i)gH872UsbRing[(write+2U+i)%H872_USB_RING_BYTES]=(uint8_t)line[i];
+    __atomic_store_n(&gH872UsbWrite,write+need,__ATOMIC_RELEASE);
+    return true;
+}
+extern "C" uint32_t native_legacy_frame_pair_usb_read(uint8_t *out,uint32_t capacity) {
+    if(!out || capacity<3U)return 0;
+    const uint32_t read=__atomic_load_n(&gH872UsbRead,__ATOMIC_RELAXED);
+    const uint32_t write=__atomic_load_n(&gH872UsbWrite,__ATOMIC_ACQUIRE);
+    if(write-read<3U)return 0;
+    const uint32_t length=(uint32_t)gH872UsbRing[read%H872_USB_RING_BYTES]|
+        ((uint32_t)gH872UsbRing[(read+1U)%H872_USB_RING_BYTES]<<8);
+    if(!length || write-read<2U+length || length>capacity)return 0;
+    for(uint32_t i=0;i<length;++i)out[i]=gH872UsbRing[(read+2U+i)%H872_USB_RING_BYTES];
+    __atomic_store_n(&gH872UsbRead,read+2U+length,__ATOMIC_RELEASE);
+    return length;
+}
+extern "C" int native_legacy_frame_pair_export(unsigned budget) {
+    uint32_t expected=2U;
+    if(__atomic_compare_exchange_n(&gH872State,&expected,3U,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {
+        gH872ExportIndex=0;gH872HeaderQueued=0;gH872EndQueued=0;
+    } else if(expected!=3U) return 0;
+    char line[640];
+    if(!gH872HeaderQueued) {
+        int n=snprintf(line,sizeof line,"NATIVE_H872_FRAME_HEADER: v=%u boot=%llx seq=%llu time_us=%llu request=0x%llx surface=0x%llx surface_id=%u width=%u height=%u source_format=%08x source_stride=%u target_stride=%u source_nonblack=%u target_nonblack=%u source_bbox=%u,%u-%u,%u target_bbox=%u,%u-%u,%u records=%u max=%u omitted=%u source_crc=%08x target_crc=%08x record_crc=%08x flags=%u\n",
+            gH872Header.version,(unsigned long long)gH872Header.boot_token,(unsigned long long)gH872Header.swap_seq,
+            (unsigned long long)gH872Header.time_us,(unsigned long long)gH872Header.request,(unsigned long long)gH872Header.surface,
+            gH872Header.surface_id,gH872Header.width,gH872Header.height,gH872Header.source_format,gH872Header.source_stride,
+            gH872Header.target_stride,gH872Header.source_nonblack,gH872Header.target_nonblack,
+            gH872Header.source_bbox[0],gH872Header.source_bbox[1],gH872Header.source_bbox[2],gH872Header.source_bbox[3],
+            gH872Header.target_bbox[0],gH872Header.target_bbox[1],gH872Header.target_bbox[2],gH872Header.target_bbox[3],
+            gH872Header.records,gH872Header.max_records,gH872Header.omitted,gH872Header.source_crc32,gH872Header.target_crc32,
+            gH872Header.record_crc32,gH872Header.flags);
+        if(n<=0 || (uint32_t)n>=sizeof line || !h872RingPush(line,(uint32_t)n))return 0;
+        gH872HeaderQueued=1;
+    }
+    if(!budget)budget=H872_EXPORT_RECORDS_PER_STEP;
+    while(gH872ExportIndex<gH872Header.records) {
+        uint32_t count=gH872Header.records-gH872ExportIndex;if(count>16U)count=16U;
+        const uint8_t *records=gH872Records+(uint64_t)gH872ExportIndex*H872_RECORD_BYTES;
+        char hex[16U*H872_RECORD_BYTES*2U+1U];static const char digits[]="0123456789abcdef";
+        for(uint32_t i=0;i<count*H872_RECORD_BYTES;++i){hex[i*2]=digits[records[i]>>4];hex[i*2+1]=digits[records[i]&15U];}
+        hex[count*H872_RECORD_BYTES*2U]=0;
+        int n=snprintf(line,sizeof line,"NATIVE_H872_FRAME_DATA: offset=%u count=%u crc=%08x data=%s\n",
+            gH872ExportIndex,count,h872Crc32(records,count*H872_RECORD_BYTES),hex);
+        if(n<=0 || (uint32_t)n>=sizeof line || !h872RingPush(line,(uint32_t)n))break;
+        gH872ExportIndex+=count;
+        if(budget<=count)break;
+        budget-=count;
+    }
+    if(gH872ExportIndex>=gH872Header.records && !gH872EndQueued) {
+        int n=snprintf(line,sizeof line,"NATIVE_H872_FRAME_END: status=%s records=%u omitted=%u source_crc=%08x target_crc=%08x record_crc=%08x\n",
+            gH872Header.flags?"truncated":"ok",gH872Header.records,gH872Header.omitted,
+            gH872Header.source_crc32,gH872Header.target_crc32,gH872Header.record_crc32);
+        if(n<=0 || (uint32_t)n>=sizeof line || !h872RingPush(line,(uint32_t)n))return 0;
+        gH872EndQueued=1;__atomic_store_n(&gH872State,4U,__ATOMIC_RELEASE);return 1;
+    }
+    return 0;
 }
 // The life of every accepted swap, from the kernel's side: validated (the client submitted it), offered to the GPU copy (or started on the CPU),
 // and retired. Times are microseconds since boot; the last 64 are kept.

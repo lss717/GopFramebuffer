@@ -30,7 +30,8 @@ extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surfa
 extern "C" uint32_t native_legacy_surface_format(OSObject *),native_legacy_surface_planes(OSObject *);
 extern "C" void native_legacy_frame_observed(unsigned kind,uint64_t count,uint64_t minx,uint64_t miny,uint64_t maxx,uint64_t maxy);
 extern "C" void native_legacy_frame_colors_observed(const uint32_t *colors,const uint64_t *counts,uint64_t other);
-extern "C" void native_legacy_frame_snapshot_capture(const void *,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t,uint32_t);
+extern "C" void native_legacy_frame_pair_capture(const volatile void *,uint64_t,uint64_t,
+    const volatile void *,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint64_t,uint64_t,uint32_t);
 extern "C" void native_legacy_surface_record(uintptr_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t,uint32_t);
 extern "C" uint32_t native_legacy_surface_id(OSObject *);
 extern "C" uint64_t native_legacy_probe_now_us(void);
@@ -874,13 +875,13 @@ public:
         __asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(tLayout));
         // The two content scans read every pixel again; they only describe the first frames (the probe keeps 32).
         {static bool scanArgRead;if(!scanArgRead){scanArgRead=true;unsigned v=0;PE_parse_boot_argn("sheng-fb-scan",&v,sizeof v);if(v)scanBudget=v;}}
+        bool capturePair=false;
         if(scanBudget) {
             --scanBudget;
             uint64_t scan[5];
             if(native_legacy_frame_scan(reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height,scan)) {
                 native_legacy_frame_observed(0,scan[0],scan[1],scan[2],scan[3],scan[4]);
-                native_legacy_frame_snapshot_capture(reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,
-                    width,height,sourceFormat,scan[0],(uintptr_t)request,(uintptr_t)surface,native_legacy_surface_id(surface));
+                capturePair=true;
             }
             uint32_t colors[4];uint64_t counts[4],other=0;
             if(native_legacy_frame_colors(reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height,colors,counts,&other))
@@ -917,6 +918,12 @@ public:
             stored=length;
         }
         __asm__ volatile("dsb sy" ::: "memory");
+        if(capturePair) {
+            native_legacy_frame_pair_capture(
+                reinterpret_cast<const volatile void *>(source->getVirtualAddress()),source->getLength(),sourceStride,
+                reinterpret_cast<const volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
+                width,height,sourceFormat,(uintptr_t)request,(uintptr_t)surface,native_legacy_surface_id(surface));
+        }
         panelPixels(3, stored == UINT64_MAX ? 0ull : (uint64_t)width * height);
         panelWriteRecord(3,0,height-1);   /* H625: swap copy reached the panel */
         {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));
