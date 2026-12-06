@@ -414,6 +414,7 @@ alignas(4096) static uint8_t gH871Snapshot[H871_SNAPSHOT_BLOCKS * 4096U];
 static volatile uint32_t gH871SnapshotState; /* 0 idle, 1 pending, 2 exported, 3 failed */
 extern "C" uint64_t native_ufs_boot_token(void) __attribute__((weak_import));
 extern "C" int native_ufs_frame_snapshot_write(const void *,uint32_t,uint64_t *,uint32_t *) __attribute__((weak_import));
+extern "C" uint64_t native_legacy_probe_now_us(void);
 extern "C" unsigned native_legacy_swap_seq(void);
 static uint32_t h871Crc32(const uint8_t *data,uint32_t length) {
     uint32_t crc=0xffffffffU;
@@ -448,10 +449,9 @@ extern "C" void native_legacy_frame_snapshot_capture(const void *source,uint64_t
         overflow=overflow || stored!=nonblackCount;
     }
     if(overflow)stored=0;
-    uint64_t now;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(now));
     H871FrameHeader h{};memcpy(h.magic,H871_FRAME_MAGIC,8);h.version=1;h.header_bytes=H871_HEADER_BYTES;
     h.boot_token=(&native_ufs_boot_token && native_ufs_boot_token)?native_ufs_boot_token():0;
-    h.time_us=now/24U;h.swap_seq=native_legacy_swap_seq();h.request=requestToken;h.surface=surfaceToken;
+    h.time_us=native_legacy_probe_now_us();h.swap_seq=native_legacy_swap_seq();h.request=requestToken;h.surface=surfaceToken;
     h.surface_id=surfaceId;h.width=width;h.height=height;h.source_format=sourceFormat;
     h.source_stride=(uint32_t)sourceStride;h.nonblack_count=(uint32_t)nonblackCount;
     h.stored_count=stored;h.record_bytes=H871_RECORD_BYTES;h.flags=overflow?1U:0U;
