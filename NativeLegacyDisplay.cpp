@@ -879,7 +879,7 @@ public:
             uint64_t scan[5];
             if(native_legacy_frame_scan(reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height,scan)) {
                 native_legacy_frame_observed(0,scan[0],scan[1],scan[2],scan[3],scan[4]);
-                native_legacy_frame_snapshot_capture(source->getVirtualAddress(),source->getLength(),sourceStride,
+                native_legacy_frame_snapshot_capture(reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,
                     width,height,sourceFormat,scan[0],(uintptr_t)request,(uintptr_t)surface,native_legacy_surface_id(surface));
             }
             uint32_t colors[4];uint64_t counts[4],other=0;
