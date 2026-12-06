@@ -61,6 +61,7 @@ extern "C" volatile uint32_t native_overlay_retired;
 extern "C" volatile uint32_t native_cpu_seen_mask;
 extern "C" volatile uint32_t native_cpu_samples[8];
 extern "C" void native_console_panel_handover(void);
+extern "C" { extern volatile unsigned long long video_console_panel_counts[16]; }
 
 /* H776: helper so every translation unit can tally the executing CPU without
  * pulling the kernel's cpu_number() prototype into its own include set. */
@@ -888,10 +889,30 @@ public:
                 native_legacy_frame_colors_observed(colors,counts,other);
         }
         __asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(tScan));
+        struct H874TargetSample { uint32_t x,y,sourceBefore,targetBefore,targetAfter; };
+        static const uint32_t h874Coordinates[][2]={{540,18},{961,17},{10,10},{540,960},{540,1890},{1079,1919}};
+        H874TargetSample h874Samples[sizeof(h874Coordinates)/sizeof(h874Coordinates[0])]={};
+        uint32_t h874SampleCount=0;
+        volatile unsigned long long h874VcBefore[4]={};
         if(!native_legacy_prepare_scanout()) {
             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
         }
         uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
+        if(capturePair) {
+            const volatile uint8_t *sva=reinterpret_cast<const volatile uint8_t *>(source->getVirtualAddress());
+            const volatile uint8_t *dva=reinterpret_cast<const volatile uint8_t *>(bootMapping->getVirtualAddress());
+            for(uint32_t i=0;i<sizeof(h874Coordinates)/sizeof(h874Coordinates[0]);++i) {
+                const uint32_t x=h874Coordinates[i][0],y=h874Coordinates[i][1];
+                if(x>=width || y>=height)continue;
+                const uint64_t so=(uint64_t)y*sourceStride+(uint64_t)x*4;
+                const uint64_t dto=(uint64_t)y*video.v_rowBytes+(uint64_t)x*4;
+                H874TargetSample &sample=h874Samples[h874SampleCount++];
+                sample.x=x;sample.y=y;
+                sample.sourceBefore=*reinterpret_cast<const volatile uint32_t *>(sva+so);
+                sample.targetBefore=*reinterpret_cast<const volatile uint32_t *>(dva+dto);
+            }
+            for(uint32_t i=0;i<4;++i)h874VcBefore[i]=video_console_panel_counts[12+i];
+        }
         uint64_t stored=UINT64_MAX;
         {
             // Store only what changed since the previous frame (the scanout memory is slow device memory).
@@ -919,6 +940,28 @@ public:
         }
         __asm__ volatile("dsb sy" ::: "memory");
         if(capturePair) {
+            const volatile uint8_t *sva=reinterpret_cast<const volatile uint8_t *>(source->getVirtualAddress());
+            const volatile uint8_t *dva=reinterpret_cast<const volatile uint8_t *>(bootMapping->getVirtualAddress());
+            for(uint32_t i=0;i<h874SampleCount;++i) {
+                H874TargetSample &sample=h874Samples[i];
+                const uint64_t dto=(uint64_t)sample.y*video.v_rowBytes+(uint64_t)sample.x*4;
+                sample.targetAfter=*reinterpret_cast<const volatile uint32_t *>(dva+dto);
+            }
+            IOLog("NATIVE_H874_TARGET_PROBE: phys=0x%llx len=%llu map_options=0x%x vbase=0x%llx source_stride=%llu target_stride=%llu vc_handover_before=%llu/%llu/%llu/%llu vc_after=%llu/%llu/%llu/%llu samples=%u\n",
+                (unsigned long long)bootMapping->getPhysicalAddress(),
+                (unsigned long long)bootMapping->getLength(),(unsigned)bootMapping->getMapOptions(),
+                (unsigned long long)(uintptr_t)bootMapping->getVirtualAddress(),
+                (unsigned long long)sourceStride,(unsigned long long)video.v_rowBytes,
+                h874VcBefore[0],h874VcBefore[1],h874VcBefore[2],h874VcBefore[3],
+                video_console_panel_counts[12],video_console_panel_counts[13],
+                video_console_panel_counts[14],video_console_panel_counts[15],h874SampleCount);
+            for(uint32_t i=0;i<h874SampleCount;++i) {
+                H874TargetSample &sample=h874Samples[i];
+                const uint64_t so=(uint64_t)sample.y*sourceStride+(uint64_t)sample.x*4;
+                IOLog("NATIVE_H874_TARGET_POINT: i=%u x=%u y=%u source=0x%08x before=0x%08x after=0x%08x source_after=0x%08x\n",
+                    i,sample.x,sample.y,sample.sourceBefore,sample.targetBefore,sample.targetAfter,
+                    *reinterpret_cast<const volatile uint32_t *>(sva+so));
+            }
             native_legacy_frame_pair_capture(
                 reinterpret_cast<const volatile void *>(source->getVirtualAddress()),source->getLength(),sourceStride,
                 reinterpret_cast<const volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
