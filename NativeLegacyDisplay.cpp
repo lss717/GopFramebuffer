@@ -262,6 +262,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool primary=false;
     bool logicalPM=false;
     bool transferred=false;
+    bool havePresentedContent=false;
     // Every request the validator accepted and the family has not retired yet. A client may submit swap N+1 while swap N is still on the GPU
     // (int-131: swap 3 was validated during swap 2's GPU copy and one remembered pointer lost swap 2, which then never retired and left
     // every wait on it busy), so more than one can be pending.
@@ -807,6 +808,20 @@ public:
          static bool prevBlank=true;
          if(blankNow!=prevBlank){prevBlank=blankNow;IOLog("NATIVE_LEGACY: PATH seq=%u has_surface=%u at_us=%llu\n",native_legacy_swap_seq(),blankNow?0u:1u,(unsigned long long)native_legacy_probe_now_us());}}
         if(!surface) {
+            unsigned holdLastFrame=0;
+            PE_parse_boot_argn("-k",&holdLastFrame,sizeof(holdLastFrame));
+            if(holdLastFrame==1 && havePresentedContent) {
+                static unsigned holdTrace=0;
+                if(holdTrace<8) {
+                    ++holdTrace;
+                    IOLog("NATIVE_H881_NULL_HOLD: seq=%u decision=keep_last at_us=%llu\n",
+                        native_legacy_swap_seq(),(unsigned long long)native_legacy_probe_now_us());
+                }
+                transferred=true;
+                native_legacy_transfer_observed(kIOReturnSuccess,request,0);
+                finishTransfer(request);
+                return;
+            }
             panelEnter(2);
             // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
             PE_Video blank={};
@@ -1052,7 +1067,7 @@ public:
                 uint64_t seg1=(uint64_t)source->getPhysicalSegment(0,&seglen,0);
                 native_legacy_surface_record(reinterpret_cast<uintptr_t>(surface), (uint32_t)native_legacy_surface_width(surface), (uint32_t)native_legacy_surface_height(surface), sourceFormat, native_legacy_surface_planes(surface), sid, kva, mlen, seg1, (uint32_t)seglen);
                 }
-        OSSafeReleaseNULL(source);transferred=true;
+        OSSafeReleaseNULL(source);transferred=true;havePresentedContent=true;
         native_legacy_transfer_observed(kIOReturnSuccess,request,length);
         finishTransfer(request);
     }
