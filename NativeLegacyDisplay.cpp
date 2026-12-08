@@ -1266,8 +1266,10 @@ public:
             OSObject *none[4]={};memcpy(none,bytes+2624,sizeof(none));
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
             bool options=true;for(unsigned offset=804;offset<=812;offset+=4)options=options && word(offset)==0;
+            const bool logicalSize=word(816)==width && word(820)==height;
+            const bool physicalSize=lowScale>1 && word(816)==width*lowScale && word(820)==height*lowScale;
             if(!none[0] && !none[1] && !none[2] && !none[3] && width && height && options &&
-               word(816)==width && word(820)==height && native_legacy_blank_state(word(792),word(796),word(800))) {
+               (logicalSize || physicalSize) && native_legacy_blank_state(word(792),word(796),word(800))) {
                 reason=5;accepted=true;
             }
         }
