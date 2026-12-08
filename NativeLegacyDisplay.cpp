@@ -13,6 +13,11 @@
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMpowerState.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSSymbol.h>
+#include <libkern/OSMetaClass.h>
 #include <pexpert/pexpert.h>
 extern "C" __attribute__((noreturn)) void native_legacy_backend_guard(unsigned,void *,void *);
 extern "C" IOService *native_legacy_display_allocate(void);
@@ -38,6 +43,148 @@ extern "C" uint64_t native_legacy_probe_now_us(void);
 extern "C" unsigned native_legacy_swap_seq(void);
 extern "C" void native_legacy_surface_scan(uintptr_t,uint32_t,uint32_t,uint32_t);
 extern "C" void native_legacy_swap_validation_observed(bool,unsigned,const void *,const void *);
+
+/* H899: CoreBrightness and QuartzCore's libEDR expect a backlight service that
+ * conforms to AppleARMBacklight and publishes IODisplayParameters. H898
+ * published backlight-control on the framebuffer without either companion,
+ * which made selector 6 return kIOReturnTimeout about once every five seconds.
+ * The bootloader keeps the OP5 panel backlight enabled, so this service exposes
+ * the existing panel state and accepts brightness requests without touching
+ * another I2C controller. */
+namespace {
+constexpr uint32_t kH899MaxLevel = 4095;
+constexpr uint32_t kH899MinNits = 2;
+constexpr uint32_t kH899MidNits = 140;
+constexpr uint32_t kH899MaxNits = 500;
+const OSMetaClass *gH899AppleBacklightMeta = nullptr;
+}
+
+class NativeLegacyBacklight : public IOService {
+    OSDeclareDefaultStructors(NativeLegacyBacklight)
+    uint32_t level = kH899MaxLevel;
+    static const OSMetaClass *appleMetaClass(const OSMetaClassBase *) {
+        return gH899AppleBacklightMeta;
+    }
+    bool impersonateAppleARMBacklight() {
+        OSSymbol *name = OSSymbol::withCString("AppleARMBacklight");
+        gH899AppleBacklightMeta = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
+        OSSafeReleaseNULL(name);
+        if (!gH899AppleBacklightMeta) {
+            IOLog("NATIVE_H899_BACKLIGHT: conformance=failed reason=metaclass-missing\n");
+            return false;
+        }
+#if __has_feature(ptrauth_calls)
+        IOLog("NATIVE_H899_BACKLIGHT: conformance=failed reason=arm64e-vtable\n");
+        return false;
+#else
+        enum { kSlots = 320, kGetMetaClassSlot = 7 };
+        uintptr_t *copy = static_cast<uintptr_t *>(IOMalloc(kSlots * sizeof(uintptr_t)));
+        if (!copy) return false;
+        memcpy(copy, *reinterpret_cast<uintptr_t **>(this), kSlots * sizeof(uintptr_t));
+        copy[kGetMetaClassSlot] = reinterpret_cast<uintptr_t>(&NativeLegacyBacklight::appleMetaClass);
+        __asm__ volatile("dmb ish" ::: "memory");
+        *reinterpret_cast<uintptr_t **>(this) = copy;
+        return true;
+#endif
+    }
+    void publishParameters() {
+        OSDictionary *brightness = OSDictionary::withCapacity(3);
+        OSDictionary *milliNits = OSDictionary::withCapacity(3);
+        OSDictionary *parameters = OSDictionary::withCapacity(2);
+        OSNumber *min = OSNumber::withNumber(0ULL, 32);
+        OSNumber *max = OSNumber::withNumber((uint64_t)kH899MaxLevel, 32);
+        OSNumber *value = OSNumber::withNumber((uint64_t)level, 32);
+        OSNumber *minMilli = OSNumber::withNumber((uint64_t)kH899MinNits * 1000ULL, 32);
+        OSNumber *maxMilli = OSNumber::withNumber((uint64_t)kH899MaxNits * 1000ULL, 32);
+        OSNumber *valueMilli = OSNumber::withNumber((uint64_t)level * kH899MaxNits * 1000ULL / kH899MaxLevel, 32);
+        if (brightness && milliNits && parameters && min && max && value && minMilli && maxMilli && valueMilli) {
+            brightness->setObject("min", min);
+            brightness->setObject("max", max);
+            brightness->setObject("value", value);
+            milliNits->setObject("min", minMilli);
+            milliNits->setObject("max", maxMilli);
+            milliNits->setObject("value", valueMilli);
+            parameters->setObject("brightness", brightness);
+            parameters->setObject("BrightnessMilliNits", milliNits);
+            setProperty("IODisplayParameters", parameters);
+        }
+        OSSafeReleaseNULL(valueMilli);
+        OSSafeReleaseNULL(maxMilli);
+        OSSafeReleaseNULL(minMilli);
+        OSSafeReleaseNULL(value);
+        OSSafeReleaseNULL(max);
+        OSSafeReleaseNULL(min);
+        OSSafeReleaseNULL(parameters);
+        OSSafeReleaseNULL(milliNits);
+        OSSafeReleaseNULL(brightness);
+
+        OSDictionary *calibration = OSDictionary::withCapacity(9);
+        if (!calibration) return;
+        const struct { const char *key; uint32_t nits; } fields[] = {
+            {"lMinProduct", kH899MinNits}, {"lMidProduct", kH899MidNits}, {"lMaxProduct", kH899MaxNits},
+            {"lMinPanel", kH899MinNits}, {"lMidPanel", kH899MidNits}, {"lMaxPanel", kH899MaxNits},
+        };
+        for (const auto &field : fields) {
+            if (OSNumber *number = OSNumber::withNumber((uint64_t)field.nits << 16, 32)) {
+                calibration->setObject(field.key, number);
+                number->release();
+            }
+        }
+        const char *const zeroKeys[] = {"current-for-max-backlight", "current-for-mid-backlight", "hardware-max-current-limit"};
+        for (const char *key : zeroKeys) {
+            if (OSNumber *zero = OSNumber::withNumber(0ULL, 32)) {
+                calibration->setObject(key, zero);
+                zero->release();
+            }
+        }
+        setProperty("backlight-calibration-parameters", calibration);
+        calibration->release();
+    }
+public:
+    bool start(IOService *provider) override {
+        if (!IOService::start(provider)) return false;
+        if (!impersonateAppleARMBacklight()) return false;
+        setProperty("NativeSandboxGrantProcess", "backboardd");
+        setProperty("backlight-control", kOSBooleanTrue);
+        publishParameters();
+        registerService();
+        IOLog("NATIVE_H899_BACKLIGHT: conformance=AppleARMBacklight published=1 level=%u hardware=fixed-bootloader\n", level);
+        return true;
+    }
+    IOReturn setProperties(OSObject *properties) override {
+        OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
+        if (!dictionary) return kIOReturnBadArgument;
+        OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"));
+        if (!brightness) return kIOReturnSuccess;
+        const uint64_t requested = brightness->unsigned32BitValue();
+        level = requested > kH899MaxLevel ? kH899MaxLevel : (uint32_t)requested;
+        publishParameters();
+        return kIOReturnSuccess;
+    }
+};
+OSDefineMetaClassAndStructors(NativeLegacyBacklight, IOService)
+
+static NativeLegacyBacklight *gNativeLegacyBacklight = nullptr;
+static bool nativeLegacyPublishBacklight() {
+    if (gNativeLegacyBacklight) return true;
+    NativeLegacyBacklight *service = OSTypeAlloc(NativeLegacyBacklight);
+    if (!service || !service->init()) {
+        OSSafeReleaseNULL(service);
+        IOLog("NATIVE_H899_BACKLIGHT: init=failed\n");
+        return false;
+    }
+    IOService *platform = IOService::getPlatform();
+    if (!platform || !service->attach(platform) || !service->start(platform)) {
+        if (service->getProvider()) service->detach(platform);
+        service->release();
+        IOLog("NATIVE_H899_BACKLIGHT: start=failed\n");
+        return false;
+    }
+    gNativeLegacyBacklight = service;
+    service->release();
+    return true;
+}
+
 // Color-status panel inputs. These are diagnostics only; the panel is drawn
 // from the UFS heartbeat so it remains visible even when the console scrolls.
 extern "C" volatile uint32_t native_legacy_stage;
@@ -757,10 +904,11 @@ public:
  * assumption of int-210 does not hold on this port.  Same bound original setDisplayRefreshProperties,
  * only the hz condition opens; >60 and <60 behavior unchanged. */
         if(primary && hz>=60 && hz<=240)native_legacy_set_refresh_properties(this);
-        // H140: backboardd registers an IOPropertyMatch notification on
-        // "backlight-control" and only then brings up the display path.
-        // Publish it before the service becomes visible.
-        setProperty("backlight-control",kOSBooleanTrue);
+        // H899: CoreBrightness requires AppleARMBacklight conformance and
+        // IODisplayParameters in addition to backlight-control. Publish the
+        // companion service first, or keep the old unpaired flag as a fallback
+        // so the display remains discoverable if construction fails.
+        if(!nativeLegacyPublishBacklight()) setProperty("backlight-control",kOSBooleanTrue);
         IOService::registerService(options);native_legacy_registration_observed(this);
         native_boot_flags |= 0x8000000U;
         // H141: the UFS probe cannot find this service by class name even though
