@@ -891,18 +891,36 @@ public:
         IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
         __asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(tDescriptor));
         PE_Video video={};
-        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+        uint32_t displayWidth=0,displayHeight=0;getDisplayDimensions(&displayWidth,&displayHeight);
+        uint32_t requestWidth=0,requestHeight=0;
+        memcpy(&requestWidth,reinterpret_cast<const unsigned char *>(request)+816,4);
+        memcpy(&requestHeight,reinterpret_cast<const unsigned char *>(request)+820,4);
+        const uint32_t surfaceWidth=native_legacy_surface_width(surface);
+        const uint32_t surfaceHeight=native_legacy_surface_height(surface);
+        /* H897: a full-screen request may retain logical or physical coordinates
+         * after the driver advertises half-sized dimensions. Choose the copy
+         * geometry from the IOSurface itself so a logical producer still takes
+         * the low-resolution path and a physical producer is copied natively. */
+        const bool physicalSurface=lowScale==2 &&
+            surfaceWidth>=displayWidth*lowScale && surfaceHeight>=displayHeight*lowScale;
+        const uint32_t copyScale=physicalSurface?1u:lowScale;
+        const uint32_t width=physicalSurface?displayWidth*lowScale:displayWidth;
+        const uint32_t height=physicalSurface?displayHeight*lowScale:displayHeight;
         uint64_t length=(uint64_t)width*height*4;
         uint32_t sourceFormat=native_legacy_surface_format(surface);
         uint64_t sourceStride=native_legacy_surface_bytestride(width,sourceFormat,
             native_legacy_surface_stride(surface));
         uint64_t allocation=native_legacy_surface_allocation(surface);
+        {static unsigned modeTrace;const unsigned trace=__atomic_add_fetch(&modeTrace,1,__ATOMIC_RELAXED);
+         if(trace<8)IOLog("NATIVE_H897_SWAP_MODE: request=%ux%u logical=%ux%u physical=%ux%u surface=%ux%u copy_scale=%u\n",
+            requestWidth,requestHeight,displayWidth,displayHeight,displayWidth*lowScale,displayHeight*lowScale,
+            surfaceWidth,surfaceHeight,copyScale);}
         if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||
-           native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
+           surfaceWidth<width || surfaceHeight<height ||
            !nativeBgra(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||
            PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
-           video.v_width!=width*lowScale || video.v_height!=height*lowScale || video.v_depth!=32 || video.v_rotate ||
-           !native_legacy_surface_bounds(width*lowScale,height*lowScale,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+           video.v_width!=displayWidth*lowScale || video.v_height!=displayHeight*lowScale || video.v_depth!=32 || video.v_rotate ||
+           !native_legacy_surface_bounds(displayWidth*lowScale,displayHeight*lowScale,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
             native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
         }
         // The diagnostic renderer repaints the page over the scanout until it is told the system owns the display; the GPU path needs that as much
@@ -910,7 +928,7 @@ public:
         if(!gpuBypass) {
             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
         }
-        if(lowScale==1 && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height)) {
+        if(copyScale==1 && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height)) {
             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
             native_legacy_swap_stage(1);
             shadowValid=false;gpuRequest=request;gpuLength=length;transferred=true;return;
@@ -920,13 +938,13 @@ public:
         if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {
             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;
         }
-        if(lowScale==1 && !native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+        if(copyScale==1 && !native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
             bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
             source->getLength(),sourceStride,width,height)) {
             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
         }
-        if(lowScale!=1 && (!native_legacy_surface_bounds(width,height,sourceStride,source->getLength(),source->getLength()) ||
-            !native_legacy_surface_bounds(width*lowScale,height*lowScale,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength()))) {
+        if(copyScale!=1 && (!native_legacy_surface_bounds(width,height,sourceStride,source->getLength(),source->getLength()) ||
+            !native_legacy_surface_bounds(width*copyScale,height*copyScale,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength()))) {
             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
         }
         __asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(tLayout));
@@ -938,7 +956,7 @@ public:
             uint64_t scan[5];
             if(native_legacy_frame_scan(reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height,scan)) {
                 native_legacy_frame_observed(0,scan[0],scan[1],scan[2],scan[3],scan[4]);
-                capturePair=lowScale==1;
+                capturePair=copyScale==1;
             }
             uint32_t colors[4];uint64_t counts[4],other=0;
             if(native_legacy_frame_colors(reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height,colors,counts,&other))
@@ -954,7 +972,7 @@ public:
             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
         }
         uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
-        if(capturePair && lowScale==1) {
+        if(capturePair && copyScale==1) {
             const volatile uint8_t *sva=reinterpret_cast<const volatile uint8_t *>(source->getVirtualAddress());
             const volatile uint8_t *dva=reinterpret_cast<const volatile uint8_t *>(bootMapping->getVirtualAddress());
             for(uint32_t i=0;i<sizeof(h874Coordinates)/sizeof(h874Coordinates[0]);++i) {
@@ -970,13 +988,13 @@ public:
             for(uint32_t i=0;i<4;++i)h874VcBefore[i]=video_console_panel_counts[12+i];
         }
         uint64_t stored=UINT64_MAX;
-        if(lowScale==2) {
+        if(copyScale==2) {
             shadowValid=false;
             if(!copyDoubled(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
                 reinterpret_cast<const uint8_t *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height)) {
                 OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
             }
-            stored=length*lowScale*lowScale;
+            stored=length*copyScale*copyScale;
             native_legacy_lowres_copies=native_legacy_lowres_copies+1;
         } else {
             // Store only what changed since the previous frame (the scanout memory is slow device memory).
@@ -1003,7 +1021,7 @@ public:
             stored=length;
         }
         __asm__ volatile("dsb sy" ::: "memory");
-        if(capturePair && lowScale==1) {
+        if(capturePair && copyScale==1) {
             const volatile uint8_t *sva=reinterpret_cast<const volatile uint8_t *>(source->getVirtualAddress());
             const volatile uint8_t *dva=reinterpret_cast<const volatile uint8_t *>(bootMapping->getVirtualAddress());
             for(uint32_t i=0;i<h874SampleCount;++i) {
@@ -1031,8 +1049,8 @@ public:
                 reinterpret_cast<const volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
                 width,height,sourceFormat,(uintptr_t)request,(uintptr_t)surface,native_legacy_surface_id(surface));
         }
-        panelPixels(3, stored == UINT64_MAX ? 0ull : (uint64_t)width * height * lowScale * lowScale);
-        panelWriteRecord(3,0,height*lowScale-1);   /* H625: swap copy reached the panel */
+        panelPixels(3, stored == UINT64_MAX ? 0ull : (uint64_t)width * height * copyScale * copyScale);
+        panelWriteRecord(3,0,displayHeight*lowScale-1);   /* H625: swap copy reached the panel */
         {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));
             native_legacy_copy_timing_observed(copyEnd-copyStart,stored);
             /* H272r: the total time from kick entry to copy end, so the 99 s can be
@@ -1049,7 +1067,7 @@ public:
          * not physical-panel confirmation. */
         {const volatile unsigned char *sva=reinterpret_cast<const volatile unsigned char *>(source->getVirtualAddress());
          const volatile unsigned char *dva=reinterpret_cast<const volatile unsigned char *>(bootMapping->getVirtualAddress());
-         if(lowScale==1){
+          if(copyScale==1){
              native_legacy_fgrid(sva,(uint64_t)source->getLength(),(uint64_t)sourceStride,dva,(uint64_t)bootMapping->getLength(),(uint64_t)video.v_rowBytes,width,height,sourceFormat,(uint32_t)native_legacy_swap_seq(),'s');
              native_legacy_fgrid(sva,(uint64_t)source->getLength(),(uint64_t)sourceStride,dva,(uint64_t)bootMapping->getLength(),(uint64_t)video.v_rowBytes,width,height,sourceFormat,(uint32_t)native_legacy_swap_seq(),'d');
          }}
@@ -1192,29 +1210,53 @@ public:
             if(surface && surface->metaCast("IOSurface") && !surfaces[1] && !surfaces[2] && !surfaces[3] &&
                native_legacy_single_layer_state(word(792),word(796),word(800))) {
                 reason=3;bool rectangles=true;
+                const uint32_t physicalWidth=width*lowScale,physicalHeight=height*lowScale;
+                const uint32_t requestWidth=word(816),requestHeight=word(820);
+                const bool logicalGeometry=width && height && requestWidth==width && requestHeight==height;
+                const bool physicalGeometry=lowScale>1 && width && height &&
+                    requestWidth==physicalWidth && requestHeight==physicalHeight;
                 const unsigned rectOffsets[]={17,81};
                 for(unsigned offset: rectOffsets) {
                     uint32_t rect[4]={};memcpy(rect,bytes+offset,sizeof(rect));
-                    rectangles=rectangles && rect[0]==0 && rect[1]==0 && rect[2]==width && rect[3]==height;
+                    const bool logicalRect=rect[0]==0 && rect[1]==0 && rect[2]==width && rect[3]==height;
+                    const bool physicalRect=rect[0]==0 && rect[1]==0 && rect[2]==physicalWidth && rect[3]==physicalHeight;
+                    rectangles=rectangles && (logicalRect || physicalRect);
                 }
                 bool options=true;for(unsigned offset=804;offset<=812;offset+=4)options=options && word(offset)==0;
-                if(width && height && rectangles && options && word(816)==width && word(820)==height) {
+                if(width && height && rectangles && options && (logicalGeometry || physicalGeometry)) {
                     reason=4;
                     IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+                    const uint32_t surfaceWidth=native_legacy_surface_width(surface);
+                    const uint32_t surfaceHeight=native_legacy_surface_height(surface);
+                    const bool physicalSurface=lowScale==2 && surfaceWidth>=physicalWidth && surfaceHeight>=physicalHeight;
+                    const uint32_t countWidth=physicalSurface?physicalWidth:width;
+                    const uint32_t countHeight=physicalSurface?physicalHeight:height;
                     // A surface larger than the display (rows or lines padded to the GPU's alignment) is accepted: only the visible rectangle,
                     // which the request's rectangles already name as the whole display, is copied.
-                    if(native_legacy_surface_width(surface)>=width && native_legacy_surface_height(surface)>=height &&
+                    if(surfaceWidth>=countWidth && surfaceHeight>=countHeight &&
                        nativeBgra(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) &&
                        memory && memory->metaCast("IOMemoryDescriptor") &&
-                       native_legacy_surface_bounds(width,height,
-                           native_legacy_surface_bytestride(width,native_legacy_surface_format(surface),
+                       native_legacy_surface_bounds(countWidth,countHeight,
+                           native_legacy_surface_bytestride(countWidth,native_legacy_surface_format(surface),
                                native_legacy_surface_stride(surface)),
                            native_legacy_surface_allocation(surface),memory->getLength())) {
                         reason=0;accepted=true;
                     } else {
-                        native_legacy_surface_rejected(native_legacy_surface_width(surface),native_legacy_surface_height(surface),
+                        native_legacy_surface_rejected(surfaceWidth,surfaceHeight,
                             native_legacy_surface_format(surface),native_legacy_surface_planes(surface),native_legacy_surface_stride(surface),
                             native_legacy_surface_allocation(surface),memory?memory->getLength():0);
+                    }
+                } else {
+                    static unsigned geometryTrace;
+                    const unsigned trace=__atomic_add_fetch(&geometryTrace,1,__ATOMIC_RELAXED);
+                    if(trace<8) {
+                        uint32_t r0[4]={},r1[4]={},state[3]={},flags[3]={};
+                        memcpy(r0,bytes+17,sizeof(r0));memcpy(r1,bytes+81,sizeof(r1));
+                        for(unsigned i=0;i<3;++i){memcpy(&state[i],bytes+792+i*4,4);memcpy(&flags[i],bytes+804+i*4,4);}
+                        IOLog("NATIVE_H897_SWAP_GEOM: logical=%ux%u physical=%ux%u request=%ux%u rect0=%u,%u,%u,%u rect1=%u,%u,%u,%u options=%u/%u/%u state=%u/%u/%u logical_ok=%u physical_ok=%u\n",
+                            width,height,physicalWidth,physicalHeight,requestWidth,requestHeight,
+                            r0[0],r0[1],r0[2],r0[3],r1[0],r1[1],r1[2],r1[3],flags[0],flags[1],flags[2],
+                            state[0],state[1],state[2],logicalGeometry?1u:0u,physicalGeometry?1u:0u);
                     }
                 }
             }
