@@ -135,6 +135,14 @@ extern "C" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint6
  * [6] physical segment count, [7] primary, [8] length of the first segment. */
 extern "C" { volatile uint64_t native_legacy_scanout[10]; }
 extern "C" void native_legacy_gpu_fallback_observed(int status);
+extern "C" volatile uint64_t native_legacy_swap_timeouts;
+extern "C" volatile uint64_t native_legacy_lowres_copies;
+extern "C" volatile uint32_t native_legacy_lowres_scale;
+extern "C" {
+volatile uint64_t native_legacy_swap_timeouts=0;
+volatile uint64_t native_legacy_lowres_copies=0;
+volatile uint32_t native_legacy_lowres_scale=1;
+}
 // Display refresh tick (boot-arg sheng-vsync=<Hz>, 0 or absent: off). The original family sends the compositor's vsync message (type 5)
 // through native_legacy_vsync_notify, the unchanged original sender, but only a platform subclass calls it from the panel's vblank and
 // that subclass is not part of this port: without it the render server never saw a vsync. The GOP scanout has no vblank interrupt, so a
@@ -263,6 +271,26 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool logicalPM=false;
     bool transferred=false;
     bool havePresentedContent=false;
+    uint32_t lowScale=1;
+    uint64_t *lowRow=nullptr;
+    uint32_t lowRowPixels=0;
+    bool copyDoubled(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const uint8_t *src,
+                     uint64_t srcLength,uint64_t srcStride,uint32_t width,uint32_t height) {
+        if(!lowRow || lowRowPixels<width || !height || srcStride<uint64_t(width)*4 ||
+           dstStride<uint64_t(width)*8 ||
+           srcStride*(height-1)+uint64_t(width)*4>srcLength ||
+           dstStride*(2ull*height-1)+uint64_t(width)*8>dstLength)return false;
+        volatile uint8_t *out=static_cast<volatile uint8_t *>(dst);
+        for(uint32_t y=0;y<height;++y) {
+            const uint32_t *in=reinterpret_cast<const uint32_t *>(src+uint64_t(y)*srcStride);
+            for(uint32_t x=0;x<width;++x){const uint64_t v=in[x];lowRow[x]=v|v<<32;}
+            for(unsigned r=0;r<2;++r) {
+                volatile uint64_t *row=reinterpret_cast<volatile uint64_t *>(out+(2ull*y+r)*dstStride);
+                for(uint32_t x=0;x<width;++x)row[x]=lowRow[x];
+            }
+        }
+        return true;
+    }
     // Every request the validator accepted and the family has not retired yet. A client may submit swap N+1 while swap N is still on the GPU
     // (int-131: swap 3 was validated during swap 2's GPU copy and one remembered pointer lost swap 2, which then never retired and left
     // every wait on it busy), so more than one can be pending.
@@ -373,7 +401,10 @@ public:
         };
         if(loop)loop->runAction(action,this,&args);else finishGpuSwap(status);
     }
-    void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
+    void free() override {
+        if(lowRow){IOFree(lowRow,sizeof(uint64_t)*lowRowPixels);lowRow=nullptr;lowRowPixels=0;}
+        stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();
+    }
     void stop(IOService *provider) override {
         stopVsync();
         transferred=false;for(auto &entry: validated)entry=nullptr;gpuRequest=nullptr;
@@ -435,16 +466,16 @@ public:
         PE_Video video={};
         if(!PE_current_console(&video)){ panelEarly(1); return; }
         if(video.v_baseAddr!=bootMapping->getPhysicalAddress()||video.v_depth!=32||video.v_rotate){ panelEarly(1); return; }
-        if(video.v_width!=w||video.v_height!=h){ panelEarly(1); return; }
+        if(video.v_width!=w*lowScale||video.v_height!=h*lowScale){ panelEarly(1); return; }
         if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
-            bootMapping->getLength(),video.v_rowBytes,w,h,color)){ panelEarly(1); return; }
+            bootMapping->getLength(),video.v_rowBytes,w*lowScale,h*lowScale,color)){ panelEarly(1); return; }
         uintptr_t base=static_cast<uintptr_t>(bootMapping->getVirtualAddress());
-        uintptr_t end=base+static_cast<uintptr_t>(video.v_rowBytes)*h;
+        uintptr_t end=base+static_cast<uintptr_t>(video.v_rowBytes)*h*lowScale;
         for(uintptr_t a=base&~static_cast<uintptr_t>(63);a<end;a+=64)
             __asm__ volatile("dc civac, %0"::"r"(a):"memory");
         __asm__ volatile("dsb sy":::"memory");
-        panelPixels(1, (uint64_t)w * h);
-        panelWriteRecord(1,0,h-1);   /* H625: a panic fill covers the whole panel */
+        panelPixels(1, (uint64_t)w * h * lowScale * lowScale);
+        panelWriteRecord(1,0,h*lowScale-1);   /* H625: a panic fill covers the whole panel */
     }
 
     int drawTestPattern() {
@@ -455,7 +486,7 @@ public:
         uint64_t bytes=bootMapping->getLength();
         native_h868_pattern_diag[9]=w;native_h868_pattern_diag[10]=h;native_h868_pattern_diag[12]=(uint32_t)bytes;
         if(!w || !h || !bytes || bytes<h*4){native_h868_pattern_diag[4]=native_h868_pattern_diag[4]+1;native_h868_pattern_diag[8]=3;return 0;}
-        uint64_t stride=bytes/h;native_h868_pattern_diag[11]=(uint32_t)stride;
+        uint64_t stride=native_legacy_scanout[4];if(!stride)stride=bytes/((uint64_t)h*lowScale);native_h868_pattern_diag[11]=(uint32_t)stride;
         if(stride<w*4 || (stride&3)){native_h868_pattern_diag[5]=native_h868_pattern_diag[5]+1;native_h868_pattern_diag[8]=4;return 0;}
         volatile uint32_t *base=reinterpret_cast<volatile uint32_t *>(bootMapping->getVirtualAddress());
         if(!base){native_h868_pattern_diag[6]=native_h868_pattern_diag[6]+1;native_h868_pattern_diag[8]=5;return 0;}
@@ -572,7 +603,7 @@ public:
         uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
         uint64_t bytes=bootMapping->getLength();
         if(!w || !h || bytes<h*4)return;
-        uint64_t stride=bytes/h;if(stride<w*4 || (stride&3))return;
+        uint64_t stride=native_legacy_scanout[4];if(!stride)stride=bytes/((uint64_t)h*lowScale);if(stride<w*lowScale*4 || (stride&3))return;
         volatile uint32_t *base=reinterpret_cast<volatile uint32_t *>(bootMapping->getVirtualAddress());
         if(!base)return;
         uint32_t color=0xffff0000U;
@@ -601,7 +632,7 @@ public:
         uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
         uint64_t bytes=bootMapping->getLength();
         if(!w || !h || bytes<h*4)return;
-        uint64_t stride=bytes/h;if(stride<w*4 || (stride&3))return;
+        uint64_t stride=native_legacy_scanout[4];if(!stride)stride=bytes/((uint64_t)h*lowScale);if(stride<w*lowScale*4 || (stride&3))return;
         volatile uint32_t *base=reinterpret_cast<volatile uint32_t *>(bootMapping->getVirtualAddress());
         if(!base)return;
         uint32_t color=0xff404040U;                          // not started
@@ -629,7 +660,7 @@ public:
         uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
         uint64_t bytes=bootMapping->getLength();
         if(!w || !h || bytes<h*4)return;
-        uint64_t stride=bytes/h;if(stride<w*4 || (stride&3))return;
+        uint64_t stride=native_legacy_scanout[4];if(!stride)stride=bytes/((uint64_t)h*lowScale);if(stride<w*lowScale*4 || (stride&3))return;
         volatile uint32_t *base=reinterpret_cast<volatile uint32_t *>(bootMapping->getVirtualAddress());
         if(!base)return;
         static uint32_t on;
@@ -832,24 +863,24 @@ public:
             // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
             PE_Video blank={};
             uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
-            uint64_t blankLength=(uint64_t)bw*bh*4;
+            uint64_t blankLength=(uint64_t)bw*bh*4*lowScale*lowScale;
             if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
-               blank.v_width!=bw || blank.v_height!=bh || blank.v_depth!=32 || blank.v_rotate ||
-               !native_legacy_surface_bounds(bw,bh,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+               blank.v_width!=bw*lowScale || blank.v_height!=bh*lowScale || blank.v_depth!=32 || blank.v_rotate ||
+               !native_legacy_surface_bounds(bw*lowScale,bh*lowScale,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
                 { panelEarly(2); native_legacy_transfer_observed(kIOReturnNotReady,request,0); return; }
             }
             if(!native_legacy_prepare_scanout()) {panelEarly(2); native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
             if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
-                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
+                bootMapping->getLength(),blank.v_rowBytes,bw*lowScale,bh*lowScale,0xff000000U)) {
                 native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
             }
             __asm__ volatile("dsb sy" ::: "memory");
-            panelPixels(2, (uint64_t)bw * bh);
-            panelWriteRecord(2,0,bh-1);   /* H625: blank-screen fill */
+            panelPixels(2, (uint64_t)bw * bh * lowScale * lowScale);
+            panelWriteRecord(2,0,bh*lowScale-1);   /* H625: blank-screen fill */
             shadowValid=false;
             transferred=true;
             native_legacy_frame_observed(1,0,0,0,0,0);
-            {const uint32_t colors[4]={0xff000000U,0,0,0};const uint64_t counts[4]={(uint64_t)bw*bh,0,0,0};native_legacy_frame_colors_observed(colors,counts,0);}
+            {const uint32_t colors[4]={0xff000000U,0,0,0};const uint64_t counts[4]={(uint64_t)bw*bh*lowScale*lowScale,0,0,0};native_legacy_frame_colors_observed(colors,counts,0);}
             native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);
             finishTransfer(request);
             return;
@@ -870,8 +901,8 @@ public:
            native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
            !nativeBgra(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||
            PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
-           video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
-           !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+           video.v_width!=width*lowScale || video.v_height!=height*lowScale || video.v_depth!=32 || video.v_rotate ||
+           !native_legacy_surface_bounds(width*lowScale,height*lowScale,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
             native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
         }
         // The diagnostic renderer repaints the page over the scanout until it is told the system owns the display; the GPU path needs that as much
@@ -879,7 +910,7 @@ public:
         if(!gpuBypass) {
             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
         }
-        if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height)) {
+        if(lowScale==1 && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height)) {
             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
             native_legacy_swap_stage(1);
             shadowValid=false;gpuRequest=request;gpuLength=length;transferred=true;return;
@@ -889,9 +920,13 @@ public:
         if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {
             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;
         }
-        if(!native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+        if(lowScale==1 && !native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
             bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
             source->getLength(),sourceStride,width,height)) {
+            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+        }
+        if(lowScale!=1 && (!native_legacy_surface_bounds(width,height,sourceStride,source->getLength(),source->getLength()) ||
+            !native_legacy_surface_bounds(width*lowScale,height*lowScale,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength()))) {
             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
         }
         __asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(tLayout));
@@ -903,7 +938,7 @@ public:
             uint64_t scan[5];
             if(native_legacy_frame_scan(reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height,scan)) {
                 native_legacy_frame_observed(0,scan[0],scan[1],scan[2],scan[3],scan[4]);
-                capturePair=true;
+                capturePair=lowScale==1;
             }
             uint32_t colors[4];uint64_t counts[4],other=0;
             if(native_legacy_frame_colors(reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height,colors,counts,&other))
@@ -919,7 +954,7 @@ public:
             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
         }
         uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
-        if(capturePair) {
+        if(capturePair && lowScale==1) {
             const volatile uint8_t *sva=reinterpret_cast<const volatile uint8_t *>(source->getVirtualAddress());
             const volatile uint8_t *dva=reinterpret_cast<const volatile uint8_t *>(bootMapping->getVirtualAddress());
             for(uint32_t i=0;i<sizeof(h874Coordinates)/sizeof(h874Coordinates[0]);++i) {
@@ -935,7 +970,15 @@ public:
             for(uint32_t i=0;i<4;++i)h874VcBefore[i]=video_console_panel_counts[12+i];
         }
         uint64_t stored=UINT64_MAX;
-        {
+        if(lowScale==2) {
+            shadowValid=false;
+            if(!copyDoubled(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
+                reinterpret_cast<const uint8_t *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height)) {
+                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+            }
+            stored=length*lowScale*lowScale;
+            native_legacy_lowres_copies=native_legacy_lowres_copies+1;
+        } else {
             // Store only what changed since the previous frame (the scanout memory is slow device memory).
             uint64_t need=(uint64_t)width*height*4;
             // Differential copy is opt-in (sheng-fb-diff=1): on hardware it reads the whole source every frame and was not faster
@@ -960,7 +1003,7 @@ public:
             stored=length;
         }
         __asm__ volatile("dsb sy" ::: "memory");
-        if(capturePair) {
+        if(capturePair && lowScale==1) {
             const volatile uint8_t *sva=reinterpret_cast<const volatile uint8_t *>(source->getVirtualAddress());
             const volatile uint8_t *dva=reinterpret_cast<const volatile uint8_t *>(bootMapping->getVirtualAddress());
             for(uint32_t i=0;i<h874SampleCount;++i) {
@@ -988,8 +1031,8 @@ public:
                 reinterpret_cast<const volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
                 width,height,sourceFormat,(uintptr_t)request,(uintptr_t)surface,native_legacy_surface_id(surface));
         }
-        panelPixels(3, stored == UINT64_MAX ? 0ull : (uint64_t)width * height);
-        panelWriteRecord(3,0,height-1);   /* H625: swap copy reached the panel */
+        panelPixels(3, stored == UINT64_MAX ? 0ull : (uint64_t)width * height * lowScale * lowScale);
+        panelWriteRecord(3,0,height*lowScale-1);   /* H625: swap copy reached the panel */
         {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));
             native_legacy_copy_timing_observed(copyEnd-copyStart,stored);
             /* H272r: the total time from kick entry to copy end, so the 99 s can be
@@ -1006,8 +1049,10 @@ public:
          * not physical-panel confirmation. */
         {const volatile unsigned char *sva=reinterpret_cast<const volatile unsigned char *>(source->getVirtualAddress());
          const volatile unsigned char *dva=reinterpret_cast<const volatile unsigned char *>(bootMapping->getVirtualAddress());
-         native_legacy_fgrid(sva,(uint64_t)source->getLength(),(uint64_t)sourceStride,dva,(uint64_t)bootMapping->getLength(),(uint64_t)video.v_rowBytes,width,height,sourceFormat,(uint32_t)native_legacy_swap_seq(),'s');
-         native_legacy_fgrid(sva,(uint64_t)source->getLength(),(uint64_t)sourceStride,dva,(uint64_t)bootMapping->getLength(),(uint64_t)video.v_rowBytes,width,height,sourceFormat,(uint32_t)native_legacy_swap_seq(),'d');}
+         if(lowScale==1){
+             native_legacy_fgrid(sva,(uint64_t)source->getLength(),(uint64_t)sourceStride,dva,(uint64_t)bootMapping->getLength(),(uint64_t)video.v_rowBytes,width,height,sourceFormat,(uint32_t)native_legacy_swap_seq(),'s');
+             native_legacy_fgrid(sva,(uint64_t)source->getLength(),(uint64_t)sourceStride,dva,(uint64_t)bootMapping->getLength(),(uint64_t)video.v_rowBytes,width,height,sourceFormat,(uint32_t)native_legacy_swap_seq(),'d');
+         }}
         /* H272r: read back what is actually in the scanout right now - numeric proof of
          * who wrote last, independent of whatever the console decided to draw. */
         {
@@ -1111,6 +1156,20 @@ public:
             transferred=false;
             kickSwapQueue();
         }
+    }
+    bool cancelSwapsAfterTimeout() override {
+        native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
+        transferred=false;
+        gpuRequest=nullptr;
+        gpuLength=0;
+        gpuBypass=false;
+        havePresentedContent=false;
+        shadowValid=false;
+        for(auto &entry:validated)entry=nullptr;
+        static unsigned trace;
+        if(trace<8){++trace;IOLog("NATIVE_H896_SWAP_TIMEOUT: total=%llu scale=%u\n",
+            (unsigned long long)native_legacy_swap_timeouts,lowScale);}
+        return true;
     }
     IOReturn collectCompletionReports(uint32_t,void *,uint32_t *count,uint32_t) override {
         // The original completion helper passes null optional outputs and
@@ -1216,7 +1275,13 @@ public:
         bool valid=mapping->getVirtualAddress() && mapping->getPhysicalAddress()==video.v_baseAddr &&
                    mapping->getLength()==video.v_rowBytes*video.v_height;
         if(valid) {
-            installBootDimensions((uint32_t)video.v_width,(uint32_t)video.v_height);
+            unsigned low=0;PE_parse_boot_argn("-lr",&low,sizeof low);
+            if(low==1 && !(video.v_width&1) && !(video.v_height&1) && !lowRow) {
+                lowRow=static_cast<uint64_t *>(IOMalloc(sizeof(uint64_t)*(video.v_width/2)));
+                if(lowRow){lowRowPixels=(uint32_t)video.v_width/2;lowScale=2;}
+            }
+            native_legacy_lowres_scale=lowScale;
+            installBootDimensions((uint32_t)video.v_width/lowScale,(uint32_t)video.v_height/lowScale);
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
             // H163: what the framework can actually read from this provider.
             // The display list / mode build reads canvas-width/canvas-height
@@ -1235,10 +1300,10 @@ public:
             IOLog("NATIVE_LEGACY: dims %ux%u canvas=%u:%u,%u:%u dotpitch=%u:%u\n",
                   width,height,hasCanvasW?1:0,canvasW,hasCanvasH?1:0,canvasH,
                   hasPitch?1:0,pitch);
-            valid=width==video.v_width && height==video.v_height;
+            valid=width*lowScale==video.v_width && height*lowScale==video.v_height;
             if(valid) {
                 OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;
-                valid=native_legacy_gop_mapping_observed(this,bootMapping,width,height);
+                valid=native_legacy_gop_mapping_observed(this,bootMapping,(uint32_t)video.v_width,(uint32_t)video.v_height);
                 /* H616: what the scanout target actually is, before anything tries to
                  * map it for the GPU. The log line below read the mapping variable
                  * after it had been moved into bootMapping, so it printed zero on
@@ -1269,6 +1334,9 @@ public:
                           (unsigned)video.v_width,(unsigned)video.v_height,(unsigned)video.v_rowBytes,
                           (unsigned long long)video.v_baseAddr,(unsigned)segments,
                           (unsigned long long)firstLength,(unsigned)native_legacy_scanout[7]);
+                    IOLog("NATIVE_H896_LOWRES: scale=%u logical=%ux%u physical=%ux%u row=%u\n",
+                          lowScale,width,height,(unsigned)video.v_width,(unsigned)video.v_height,
+                          (unsigned)video.v_rowBytes);
                 }
             }
         }
@@ -1282,7 +1350,6 @@ public:
     LEAF(306)
     LEAF(307)
     LEAF(338)
-    LEAF(345)
 #undef LEAF
 };
 OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)
