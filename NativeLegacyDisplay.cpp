@@ -5,6 +5,7 @@
 #include "OriginalLegacyFramebufferABI.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <kern/clock.h>
@@ -66,9 +67,9 @@ class NativeLegacyBacklight : public IOService {
         return gH899AppleBacklightMeta;
     }
     bool impersonateAppleARMBacklight() {
-        OSSymbol *name = OSSymbol::withCString("AppleARMBacklight");
+        const OSSymbol *name = OSSymbol::withCString("AppleARMBacklight");
         gH899AppleBacklightMeta = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
-        OSSafeReleaseNULL(name);
+        if (name) name->release();
         if (!gH899AppleBacklightMeta) {
             IOLog("NATIVE_H899_BACKLIGHT: conformance=failed reason=metaclass-missing\n");
             return false;
@@ -173,7 +174,7 @@ static bool nativeLegacyPublishBacklight() {
         IOLog("NATIVE_H899_BACKLIGHT: init=failed\n");
         return false;
     }
-    IOService *platform = IOService::getPlatform();
+    IOPlatformExpert *platform = IOService::getPlatform();
     if (!platform || !service->attach(platform) || !service->start(platform)) {
         if (service->getProvider()) service->detach(platform);
         service->release();
