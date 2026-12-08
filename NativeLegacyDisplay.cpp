@@ -292,8 +292,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     // Selector 72's registration of a vsync client ends in kickSwapQueue (slot 290), which arms the tick; the tick stops by itself once
     // the last client is removed.
+    // A client may register after the last swap without another kick. Poll
+    // without sending vsync until that late registration arrives.
     void armVsync() {
-        if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;
+        if(!vsyncTimer || vsyncArmed)return;
+        if(!vsyncWanted()){vsyncArmed=true;vsyncTimer->setTimeoutMS(100);return;}
         vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;
         vsyncTimer->wakeAtTime(vsyncNext);native_legacy_vsync_observed(0,vsyncHz);
     }
@@ -328,7 +331,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void vsyncTick() {
         vsyncArmed=false;
         if(!vsyncTimer)return;
-        if(!vsyncWanted()){native_legacy_vsync_observed(2,vsyncHz);return;}
+        if(!vsyncWanted()){
+            native_legacy_vsync_observed(2,vsyncHz);
+            vsyncArmed=true;vsyncTimer->setTimeoutMS(100);return;
+        }
         const uint64_t now=mach_absolute_time();
         native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
         native_legacy_vsync_observed(1,vsyncHz);
