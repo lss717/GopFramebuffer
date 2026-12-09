@@ -501,7 +501,7 @@ static void h904StartCopyWorkers()
     }
     if (all) {
         __atomic_store_n(&gH904CopyPoolReady, 1, __ATOMIC_RELEASE);
-        IOLog("NATIVE_H904_FBCOPY: workers=%u chunks=%u timeout_us=50000 fallback=serial\n",
+        IOLog("NATIVE_H904_FBCOPY_WORKERS: workers=%u chunks=%u timeout_us=50000 fallback=serial\n",
               (unsigned)kH904CopyWorkers, (unsigned)kH904CopyChunks);
     }
 }
