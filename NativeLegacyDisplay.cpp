@@ -9,7 +9,11 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/task.h>
+#include <kern/thread.h>
+#include <mach/semaphore.h>
+#include <mach/task.h>
 #include <sys/proc.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMpowerState.h>
@@ -410,6 +414,156 @@ static void panelWriteRecord(unsigned id, uint32_t firstRow, uint32_t lastRow) {
     entry[3] = lastRow;
 }
 
+/* H904: the GOP mapping is slow device memory. Seven fixed workers plus the
+ * submitting thread split the full frame into eight disjoint row ranges.
+ * Semaphore counts preserve wakeups even if a worker has not yet blocked when
+ * the next frame is dispatched. The submitting thread owns the lock, copies
+ * one range itself, and waits for all seven workers before any source mapping
+ * can be released. A 50 ms barrier timeout cancels unscheduled workers; once
+ * all workers acknowledge, the unchanged serial copy is used as a safe full
+ * frame fallback. */
+namespace {
+enum : uint32_t { kH904CopyWorkers = 7, kH904CopyChunks = 8 };
+struct H904CopyJob {
+    uintptr_t source;
+    uintptr_t destination;
+    uint64_t sourceBytes;
+    uint64_t destinationBytes;
+    uint64_t sourceStride;
+    uint64_t destinationStride;
+    uint32_t width;
+    uint32_t height;
+};
+static H904CopyJob gH904CopyJob;
+static semaphore_t gH904CopyWake[kH904CopyWorkers];
+static semaphore_t gH904CopyDone;
+static IOLock *gH904CopyLock;
+static volatile uint32_t gH904CopyGeneration;
+static volatile uint32_t gH904CopyCancelGeneration;
+static volatile uint32_t gH904CopyRemaining;
+static volatile uint32_t gH904CopyFailed;
+static volatile uint32_t gH904CopyWorkersReady;
+static volatile uint32_t gH904CopyPoolReady;
+static volatile uint64_t gH904CopyCalls;
+static volatile uint64_t gH904CopyParallelOk;
+static volatile uint64_t gH904CopyTimeouts;
+static volatile uint64_t gH904CopyFailures;
+static volatile uint64_t gH904CopyTicks;
+static volatile uint64_t gH904CopyMaxTicks;
+
+static void h904CopyWorker(void *context, wait_result_t)
+{
+    const uint32_t index = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(context));
+    uint32_t seen = 0;
+    thread_set_thread_name(current_thread(), "h904_fbcopy");
+    __atomic_add_fetch(&gH904CopyWorkersReady, 1, __ATOMIC_RELEASE);
+    for (;;) {
+        if (semaphore_wait(gH904CopyWake[index - 1]) != KERN_SUCCESS) continue;
+        const uint32_t generation = __atomic_load_n(&gH904CopyGeneration, __ATOMIC_ACQUIRE);
+        if (generation == seen) continue;
+        seen = generation;
+        const H904CopyJob job = gH904CopyJob;
+        bool ok = true;
+        if (__atomic_load_n(&gH904CopyCancelGeneration, __ATOMIC_ACQUIRE) != generation) {
+            const uint32_t firstRow = job.height * index / kH904CopyChunks;
+            const uint32_t lastRow = job.height * (index + 1) / kH904CopyChunks;
+            ok = native_legacy_copy_rows(reinterpret_cast<volatile void *>(job.destination),
+                job.destinationBytes, job.destinationStride,
+                reinterpret_cast<const void *>(job.source), job.sourceBytes,
+                job.sourceStride, job.width, job.height, firstRow, lastRow) != 0;
+        }
+        if (!ok) __atomic_store_n(&gH904CopyFailed, 1, __ATOMIC_RELEASE);
+        if (__atomic_fetch_sub(&gH904CopyRemaining, 1, __ATOMIC_ACQ_REL) == 1) {
+            semaphore_signal(gH904CopyDone);
+        }
+    }
+}
+
+static void h904StartCopyWorkers()
+{
+    if (gH904CopyLock || gH904CopyPoolReady) return;
+    gH904CopyLock = IOLockAlloc();
+    if (!gH904CopyLock) return;
+    if (semaphore_create(kernel_task, &gH904CopyDone, SYNC_POLICY_FIFO, 0) != KERN_SUCCESS) return;
+    bool all = true;
+    for (uint32_t index = 0; index < kH904CopyWorkers; ++index) {
+        if (semaphore_create(kernel_task, &gH904CopyWake[index], SYNC_POLICY_FIFO, 0) != KERN_SUCCESS) {
+            all = false;
+            break;
+        }
+        thread_t thread = nullptr;
+        if (kernel_thread_start(h904CopyWorker,
+                reinterpret_cast<void *>(static_cast<uintptr_t>(index + 1)), &thread) != KERN_SUCCESS) {
+            all = false;
+            break;
+        }
+        thread_deallocate(thread);
+    }
+    if (all) {
+        __atomic_store_n(&gH904CopyPoolReady, 1, __ATOMIC_RELEASE);
+        IOLog("NATIVE_H904_FBCOPY: workers=%u chunks=%u timeout_us=50000 fallback=serial\n",
+              (unsigned)kH904CopyWorkers, (unsigned)kH904CopyChunks);
+    }
+}
+
+static bool h904ParallelCopy(volatile void *destination, uint64_t destinationBytes,
+    uint64_t destinationStride, const void *source, uint64_t sourceBytes,
+    uint64_t sourceStride, uint32_t width, uint32_t height)
+{
+    if (!gH904CopyLock || !__atomic_load_n(&gH904CopyPoolReady, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gH904CopyWorkersReady, __ATOMIC_ACQUIRE) != kH904CopyWorkers) return false;
+    IOLockLock(gH904CopyLock);
+    const uint64_t start = mach_absolute_time();
+    __atomic_add_fetch(&gH904CopyCalls, 1, __ATOMIC_RELAXED);
+    gH904CopyJob.source = reinterpret_cast<uintptr_t>(source);
+    gH904CopyJob.destination = reinterpret_cast<uintptr_t>(destination);
+    gH904CopyJob.sourceBytes = sourceBytes;
+    gH904CopyJob.destinationBytes = destinationBytes;
+    gH904CopyJob.sourceStride = sourceStride;
+    gH904CopyJob.destinationStride = destinationStride;
+    gH904CopyJob.width = width;
+    gH904CopyJob.height = height;
+    __atomic_store_n(&gH904CopyFailed, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gH904CopyRemaining, kH904CopyChunks, __ATOMIC_RELEASE);
+    __atomic_store_n(&gH904CopyCancelGeneration, 0, __ATOMIC_RELEASE);
+    const uint32_t generation = __atomic_add_fetch(&gH904CopyGeneration, 1, __ATOMIC_ACQ_REL);
+    for (uint32_t index = 0; index < kH904CopyWorkers; ++index) semaphore_signal(gH904CopyWake[index]);
+
+    const uint32_t firstRow = 0;
+    const uint32_t lastRow = height / kH904CopyChunks;
+    bool ok = native_legacy_copy_rows(destination, destinationBytes, destinationStride,
+        source, sourceBytes, sourceStride, width, height, firstRow, lastRow) != 0;
+    if (!ok) __atomic_store_n(&gH904CopyFailed, 1, __ATOMIC_RELEASE);
+    if (__atomic_fetch_sub(&gH904CopyRemaining, 1, __ATOMIC_ACQ_REL) != 1) {
+        mach_timespec_t timeout = {0, 50000000};
+        bool timedOut = semaphore_timedwait(gH904CopyDone, timeout) == KERN_OPERATION_TIMED_OUT;
+        if (timedOut) {
+            __atomic_add_fetch(&gH904CopyTimeouts, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&gH904CopyCancelGeneration, generation, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&gH904CopyRemaining, __ATOMIC_ACQUIRE)) {
+                semaphore_wait(gH904CopyDone);
+            }
+        }
+        if (timedOut ||
+            __atomic_load_n(&gH904CopyFailed, __ATOMIC_ACQUIRE)) ok = false;
+    }
+    if (!ok) {
+        __atomic_add_fetch(&gH904CopyFailures, 1, __ATOMIC_RELAXED);
+        ok = native_legacy_copy_rows(destination, destinationBytes, destinationStride,
+            source, sourceBytes, sourceStride, width, height, 0, height) != 0;
+    } else {
+        __atomic_add_fetch(&gH904CopyParallelOk, 1, __ATOMIC_RELAXED);
+    }
+    const uint64_t elapsed = mach_absolute_time() - start;
+    __atomic_add_fetch(&gH904CopyTicks, elapsed, __ATOMIC_RELAXED);
+    uint64_t old = __atomic_load_n(&gH904CopyMaxTicks, __ATOMIC_RELAXED);
+    while (elapsed > old && !__atomic_compare_exchange_n(&gH904CopyMaxTicks, &old, elapsed,
+        false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    IOLockUnlock(gH904CopyLock);
+    return ok;
+}
+}
+
 class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(NativeLegacyDisplay)
     IOMemoryMap *bootMapping=nullptr;
@@ -419,6 +573,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool logicalPM=false;
     bool transferred=false;
     bool havePresentedContent=false;
+    uint64_t detailedFrames=0;
     uint32_t lowScale=1;
     uint64_t *lowRow=nullptr;
     uint32_t lowRowPixels=0;
@@ -490,7 +645,21 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         // observed zero; arms/sent/idle separate unregistered, registered-
         // untriggered and triggered states on one line.
         if(progressSeconds%10==0){unsigned bh=0;unsigned long long bs=0,ba=0,bi=0;native_legacy_vsync_counts(&bh,&bs,&ba,&bi);/* H748: direct gate states from `this` (no inference layer): t=timer created, a=currently armed, w=client queue head non-null (vsyncWanted). The arms/sent/idle counters alone could not separate never-registered from registered-then-removed. */if(progressSeconds%30==0){native_smp_snapshot();}
-        native_cpu_observe_here();IOLog("NATIVE_LEGACY: beat sec=%u retire=%u vsync hz=%u arms=%llu sent=%llu idle=%llu t=%u a=%u w=%u cpus=%u avail=%u seen=0x%x overlay=%u\n",progressSeconds,native_legacy_retirement_calls,bh,ba,bs,bi,vsyncTimer?1u:0u,vsyncArmed?1u:0u,vsyncWanted()?1u:0u,ml_get_cpu_count(),ml_get_cpu_number_type(CLUSTER_TYPE_SMP,true,true),native_cpu_seen_mask,native_overlay_retired);}
+         native_cpu_observe_here();IOLog("NATIVE_LEGACY: beat sec=%u retire=%u vsync hz=%u arms=%llu sent=%llu idle=%llu t=%u a=%u w=%u cpus=%u avail=%u seen=0x%x overlay=%u\n",progressSeconds,native_legacy_retirement_calls,bh,ba,bs,bi,vsyncTimer?1u:0u,vsyncArmed?1u:0u,vsyncWanted()?1u:0u,ml_get_cpu_count(),ml_get_cpu_number_type(CLUSTER_TYPE_SMP,true,true),native_cpu_seen_mask,native_overlay_retired);}
+        if(progressSeconds%30==0){
+            const uint64_t calls=__atomic_load_n(&gH904CopyCalls,__ATOMIC_RELAXED);
+            const uint64_t ticks=__atomic_load_n(&gH904CopyTicks,__ATOMIC_RELAXED);
+            const uint64_t maxTicks=__atomic_load_n(&gH904CopyMaxTicks,__ATOMIC_RELAXED);
+            IOLog("NATIVE_H904_FBCOPY_AGG: calls=%llu parallel_ok=%llu timeouts=%llu failures=%llu workers_ready=%u pool_ready=%u avg_us=%llu max_us=%llu diagnostics_after=4/300\n",
+                (unsigned long long)calls,
+                (unsigned long long)__atomic_load_n(&gH904CopyParallelOk,__ATOMIC_RELAXED),
+                (unsigned long long)__atomic_load_n(&gH904CopyTimeouts,__ATOMIC_RELAXED),
+                (unsigned long long)__atomic_load_n(&gH904CopyFailures,__ATOMIC_RELAXED),
+                (unsigned)__atomic_load_n(&gH904CopyWorkersReady,__ATOMIC_RELAXED),
+                (unsigned)__atomic_load_n(&gH904CopyPoolReady,__ATOMIC_RELAXED),
+                (unsigned long long)(calls ? ticks/calls/24ULL : 0),
+                (unsigned long long)(maxTicks/24ULL));
+        }
         progress(progressSeconds,900);
         progressTimer->wakeAtTime(mach_absolute_time()+19200000ULL);
     }
@@ -575,6 +744,7 @@ public:
         native_boot_flags |= 0x4000000U;
         if(!startDisplay(provider))return false;
         gPanicDisplay=this;   // H315: the panic hook reaches the panel through this
+        h904StartCopyWorkers();
         startVsync();return true;
     }
     // H343: a progress bar drawn straight into the scanout, independent of the log path.  The
@@ -1120,6 +1290,8 @@ public:
         if(!native_legacy_prepare_scanout()) {
             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
         }
+        const uint64_t diagnosticFrame=++detailedFrames;
+        const bool detailedDiagnostics=diagnosticFrame<=4 || (diagnosticFrame%300)==0;
         uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
         if(capturePair && copyScale==1) {
             const volatile uint8_t *sva=reinterpret_cast<const volatile uint8_t *>(source->getVirtualAddress());
@@ -1162,10 +1334,14 @@ public:
         }
         if(stored==UINT64_MAX) {
             shadowValid=false;
-            if(!native_legacy_copy_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
-                bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
-                source->getLength(),sourceStride,width,height)) {
-                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+            if(!h904ParallelCopy(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+                    bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
+                    source->getLength(),sourceStride,width,height)) {
+                if(!native_legacy_copy_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+                    bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
+                    source->getLength(),sourceStride,width,height)) {
+                    OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+                }
             }
             stored=length;
         }
@@ -1205,7 +1381,7 @@ public:
             /* H272r: the total time from kick entry to copy end, so the 99 s can be
              * attributed to a segment instead of the whole swap. */
             uint64_t nowTick;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(nowTick));
-            IOLog("NATIVE_LEGACY_COPY: ticks=%llu us=%llu bytes=%llu kick_us=%llu\n",
+            if(detailedDiagnostics)IOLog("NATIVE_LEGACY_COPY: ticks=%llu us=%llu bytes=%llu kick_us=%llu\n",
                   (unsigned long long)(copyEnd-copyStart),
                   (unsigned long long)((copyEnd-copyStart)/24),
                   (unsigned long long)stored,
@@ -1214,7 +1390,7 @@ public:
         /* H762 FGRID: snapshot BOTH sides of this very frame's copy. The dst read happens
          * after the dsb above, so it reflects THIS copy; treat it as GOP-buffer content,
          * not physical-panel confirmation. */
-        {const volatile unsigned char *sva=reinterpret_cast<const volatile unsigned char *>(source->getVirtualAddress());
+        if(detailedDiagnostics){const volatile unsigned char *sva=reinterpret_cast<const volatile unsigned char *>(source->getVirtualAddress());
          const volatile unsigned char *dva=reinterpret_cast<const volatile unsigned char *>(bootMapping->getVirtualAddress());
           if(copyScale==1){
              native_legacy_fgrid(sva,(uint64_t)source->getLength(),(uint64_t)sourceStride,dva,(uint64_t)bootMapping->getLength(),(uint64_t)video.v_rowBytes,width,height,sourceFormat,(uint32_t)native_legacy_swap_seq(),'s');
@@ -1222,7 +1398,7 @@ public:
          }}
         /* H272r: read back what is actually in the scanout right now - numeric proof of
          * who wrote last, independent of whatever the console decided to draw. */
-        {
+        if(detailedDiagnostics){
             volatile uint32_t *scan=(volatile uint32_t *)bootMapping->getVirtualAddress();
             const uint64_t stride4=video.v_rowBytes/4;
             IOLog("NATIVE_LEGACY_RAW: entry=%llu desc=%llu map=%llu kick=%llu\\n",(unsigned long long)tEntry,(unsigned long long)tDescriptor,(unsigned long long)tMap,(unsigned long long)kickStart);

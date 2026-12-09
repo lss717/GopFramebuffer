@@ -126,17 +126,19 @@ static inline int native_legacy_frame_colors(const void *source, uint64_t source
     }
     return 1;
 }
-static inline int native_legacy_copy_pixels(volatile void *destination,
+static inline int native_legacy_copy_rows(volatile void *destination,
     uint64_t destinationBytes, uint64_t destinationStride, const void *source,
-    uint64_t sourceBytes, uint64_t sourceStride, uint32_t width, uint32_t height) {
+    uint64_t sourceBytes, uint64_t sourceStride, uint32_t width, uint32_t height,
+    uint32_t firstRow, uint32_t lastRow) {
     if (!native_legacy_copy_layout(destination,destinationBytes,destinationStride,
-        source,sourceBytes,sourceStride,width,height)) return 0;
+        source,sourceBytes,sourceStride,width,height) ||
+        firstRow>lastRow || lastRow>height) return 0;
     uintptr_t dst=(uintptr_t)destination, src=(uintptr_t)source;
     // Source and destination are both BGRA8888 little-endian words, so the pixels move unchanged. Use aligned 64-bit
     // device stores (four per iteration) instead of byte-wise pixel assembly: the stores into device memory dominate.
     // The destination base and stride are 8-byte aligned in practice (checked here); otherwise 32-bit stores remain.
     int wide=!(dst&7) && !(destinationStride&7);
-    for (uint32_t row=0;row<height;++row) {
+    for (uint32_t row=firstRow;row<lastRow;++row) {
         volatile uint32_t *out=(volatile uint32_t *)(dst+row*destinationStride);
         const unsigned char *in=(const unsigned char *)(src+row*sourceStride);
         uint32_t column=0;
@@ -156,6 +158,13 @@ static inline int native_legacy_copy_pixels(volatile void *destination,
         }
     }
     return 1;
+}
+
+static inline int native_legacy_copy_pixels(volatile void *destination,
+    uint64_t destinationBytes, uint64_t destinationStride, const void *source,
+    uint64_t sourceBytes, uint64_t sourceStride, uint32_t width, uint32_t height) {
+    return native_legacy_copy_rows(destination,destinationBytes,destinationStride,
+        source,sourceBytes,sourceStride,width,height,0,height);
 }
 
 // Differential copy for the slow scanout memory: only 64-byte blocks that differ from the previous frame (kept in an ordinary
